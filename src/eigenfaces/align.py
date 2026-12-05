@@ -128,6 +128,46 @@ def align_face(
     return np.clip(crop, 0.0, 1.0)
 
 
+def outside_fraction(
+    landmarks: np.ndarray, image_shape: tuple[int, ...], shape: tuple[int, int] = CROP_SHAPE
+) -> float:
+    """Return the fraction of the aligned crop that would lie outside the image.
+
+    :func:`align_face` fills such pixels by repeating the border, which smears the crop. This
+    happens when a face is too close to the camera or at the edge of the picture.
+
+    Parameters
+    ----------
+    landmarks : np.ndarray
+        ``(5, 2)`` landmark positions ``(x, y)`` in the image.
+    image_shape : tuple of int
+        Shape of the image (``(H, W)`` or ``(H, W, channels)``).
+    shape : tuple of int
+        ``(height, width)`` of the crop.
+
+    Returns
+    -------
+    float
+        Value in [0, 1]; 0 means the whole crop comes from inside the image.
+    """
+    height, width = shape
+    template = TEMPLATE * np.array([width / CROP_SHAPE[1], height / CROP_SHAPE[0]])
+    M = similarity_transform(np.asarray(landmarks, dtype=np.float64).reshape(-1, 2), template)
+    # invert x' = A x + t to find where every crop pixel comes from in the image
+    A, t = M[:, :2], M[:, 2]
+    rows, cols = np.mgrid[0:height, 0:width]
+    crop_points = np.column_stack([cols.ravel(), rows.ravel()]).astype(np.float64)
+    source = (crop_points - t) @ np.linalg.inv(A).T
+    image_h, image_w = image_shape[:2]
+    outside = (
+        (source[:, 0] < 0)
+        | (source[:, 0] > image_w - 1)
+        | (source[:, 1] < 0)
+        | (source[:, 1] > image_h - 1)
+    )
+    return float(outside.mean())
+
+
 def crop_box(
     grey: np.ndarray, box: tuple[float, float, float, float], shape: tuple[int, int] = CROP_SHAPE
 ) -> np.ndarray:

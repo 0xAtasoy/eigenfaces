@@ -27,6 +27,9 @@ notebooks/*.executed.ipynb
 # ----- Optional ArcFace model (downloaded at run time) -----
 models/buffalo_sc*
 
+# ----- Synthetic team for tests (scripts/make_synthetic_session.py) -----
+/synthetic/
+
 # ----- Secrets, logs, OS and editor files -----
 .env
 .env.*

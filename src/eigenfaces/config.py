@@ -20,8 +20,9 @@ def _repository_root() -> Path:
     return here.parents[2]  # src/eigenfaces/config.py -> repository root
 
 
+REPO_ROOT: Path = _repository_root()  # where the code lives, even if EIGENFACES_ROOT is set
 _root_override = os.environ.get("EIGENFACES_ROOT", "").strip()
-ROOT: Path = Path(_root_override).expanduser().resolve() if _root_override else _repository_root()
+ROOT: Path = Path(_root_override).expanduser().resolve() if _root_override else REPO_ROOT
 
 DATA_DIR: Path = ROOT / "data"
 ATT_DIR: Path = DATA_DIR / "att_faces"

@@ -44,6 +44,26 @@ def read_image(path: Path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray:
     return image
 
 
+def write_image(path: Path, image: np.ndarray, quality: int = 95) -> None:
+    """Write an image file with OpenCV (also for non-ASCII paths on Windows).
+
+    Parameters
+    ----------
+    path : Path
+        Target file; its suffix (``.jpg``, ``.png``, ...) selects the format.
+    image : np.ndarray
+        BGR or grey ``uint8`` image.
+    quality : int
+        JPEG quality (0-100), used for ``.jpg`` / ``.jpeg`` files.
+    """
+    path = Path(path)
+    params = [cv2.IMWRITE_JPEG_QUALITY, quality] if path.suffix.lower() in PHOTO_SUFFIXES else []
+    ok, encoded = cv2.imencode(path.suffix, image, params)
+    if not ok:
+        raise OSError(f"cannot encode image for {path}")
+    encoded.tofile(path)
+
+
 def load_att(
     root: Path = ATT_DIR, aligned: bool = False, detector: YuNet | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
