@@ -18,7 +18,7 @@ space (the face map). The project has four parts:
 |---|---|
 | 1. Our implementation of the method, step by step, with short explanations | Notebook **Section 1** (mean face, small-matrix trick, eigenfaces, projection, recognition, distance from face space, face map); code in `src/eigenfaces/eigenfaces.py`, `recognition.py`, `face_map.py` |
 | 2. At least one result from the paper, reproduced | Notebook **Section 2** (Experiment 1: lighting, orientation, size; Experiment 2: threshold; Figure 4) |
-| 3. Experiments on our own images, including the main parameters | Notebook **Sections 4–5** (Improved Eigenfaces; our photos: $M'$, threshold, ablation, enrolment images, image size, our detector) |
+| 3. Experiments on our own images, including the main parameters | Notebook **Sections 4–5** (Improved Eigenfaces, including the paper's Gaussian window in 4.6; our photos: $M'$, threshold, ablation, enrolment images, image size, our detector) |
 | 4. Comparison with the library function `sklearn.decomposition.PCA` | Notebook **Section 3** (plus Fisherfaces, LBPH and optional ArcFace in 4.5) |
 | Notebook runs from top to bottom | `uv run python scripts/run_notebook.py` (also without a camera and without our photos) |
 | `requirements.txt` | in the repository root (exported from `uv.lock`) |
@@ -73,7 +73,14 @@ The window shows the camera picture with the face box and the label — **green*
 person, **red** "Unknown", **grey** "Not a face", **yellow** while enrolling — and a side panel
 with the input crop, its reconstruction from face space, both thresholds, the nearest person, the
 distance to that person, the distance from face space, the face-map $\varepsilon$, the enrolled
-people and the keys.
+people and the keys. The reconstruction shows the crop as the model sees it: after the Gaussian
+window and standardisation. When no face is found, the camera view says **no face** (grey, top
+left).
+
+**Pipeline for every frame.** Locate the face (YuNet or our face map) → align it to a 112 × 92
+grey crop → multiply the crop by the paper's **Gaussian window** $\sigma = (40, 30)$ pixels,
+centred on the face ("eliminating the background"; notebook 4.6) → standardise it → project it
+into face space → nearest enrolled crop (cosine distance) → the two thresholds.
 
 | Key | Action |
 |---|---|
@@ -90,12 +97,28 @@ by hand.
 Options: `--from-photos` enrols the "enrolled" members of `data/team/roles.json` from their
 photos; `--camera N` picks a camera; `--video FILE` reads a video instead of a camera;
 `--no-mirror` (only for a video that is already mirrored); `--components 30` ($M'$);
-`--far 0.01` (target false accept rate); `--face-map` starts with our detector; `--headless` and
-`--max-frames N` run without a window (one line per frame, used by the tests).
+`--far 0.01` (target false accept rate); `--face-map` starts with our detector; `--no-window`
+switches the Gaussian window off; `--headless` and `--max-frames N` run without a window and print
+one line per frame (used by the tests); `--log FILE` writes the same lines to a file (utf-8), also
+in the live window, so that a live test can be evaluated afterwards:
+
+```
+frame   12: levent  d=0.036 dffs=23.9 theta=0.190 levent=0.036 ozan=0.311
+frame   13: no face
+```
+
+(label, distance to the nearest enrolled crop, distance from face space, $\theta_\text{class}$ and
+the distance to each enrolled person). To compare with and without the window:
+
+```
+uv run eigenfaces-demo --people <member1> <member2> --no-window
+```
 
 **How the thresholds are set.** After every enrolment the demo rebuilds face space from the
-aligned AT&T faces plus the enrolled crops (Improved Eigenfaces: standardised crops, cosine
-distance, 1-NN, $M' = 30$).
+aligned AT&T faces plus the enrolled crops (Improved Eigenfaces: aligned crops multiplied by the
+paper's Gaussian window, standardised, cosine distance, 1-NN, $M' = 30$). The window lowers the
+accuracy on raw, uncentred images but costs nothing on aligned crops and helps strongly when the
+background changes (notebook 4.6), so the demo uses it only on its aligned crops.
 
 - $\theta_\text{class}$ accepts at most 1 % (`--far`) of the strangers it knows: the AT&T faces and
   the enrolled members mistaken for each other. Because the AT&T faces come from another camera
@@ -122,7 +145,8 @@ default.
 1. `uv run eigenfaces-demo --people <member1> <member2>` on the instructor's camera.
 2. Member 1 presses **1** and moves the head slowly until the enrolment is done; then member 2
    presses **2**. Both are recognised (green).
-3. The third member, never enrolled, steps in front of the camera: **Unknown** (red).
+3. The third member, never enrolled, steps in front of the camera: **Unknown** (red). With
+   nobody in the picture the view says **no face**.
 4. Key **D**: the same with our face-map detector.
 
 **Camera troubleshooting.** The demo (and the capture tool) try the cameras 0–3 with the
@@ -224,7 +248,8 @@ notebooks/eigenfaces.ipynb     the notebook (Sections 1-7)
 src/eigenfaces/
   config.py                    paths (pathlib, EIGENFACES_ROOT), seed, crop size, template
   eigenfaces.py                face space: small-matrix trick, projection, distance from face space
-  recognition.py               EigenfaceRecognizer: nearest class, four cases, calibration
+  recognition.py               EigenfaceRecognizer: nearest class, four cases, calibration,
+                               Gaussian window
   face_map.py                  face map (Eq. 15 corrected, normalised windows), FaceMapDetector
   evaluation.py                splits, cross-validation, one-SE rule, open-set rates, DET
   align.py                     grey conversion, similarity transform, alignment, standardisation
@@ -268,7 +293,9 @@ uv run ruff check .
 uv run python scripts/run_notebook.py
 ```
 
-`tests/test_demo_headless.py` runs the whole demo without a camera on the synthetic video.
+The 42 tests include `tests/test_demo_headless.py`, which runs the whole demo without a camera
+on the synthetic video, and `tests/test_window.py` (the Gaussian window, the per-frame line and
+"no face" on an empty scene).
 
 ## AI tools
 

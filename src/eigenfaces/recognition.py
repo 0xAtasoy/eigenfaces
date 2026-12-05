@@ -9,6 +9,11 @@ thresholds ``θ_class`` and ``θ_face`` the paper distinguishes four cases:
 2. near face space but not near any class: an unknown face;
 3. far from face space but near a class: not a face (the weights alone would mislead);
 4. far from face space and not near a class: not a face.
+
+The paper also proposes "eliminating the background": multiplying the input image by a 2-D
+Gaussian window centred on the face (:func:`gaussian_window`), so that the background counts
+less. This only makes sense for aligned crops, where the face really is in the centre of the
+image; in raw images such as the AT&T photos the window also cuts into faces that are off centre.
 """
 
 from collections.abc import Sequence
@@ -17,6 +22,7 @@ from typing import Self
 
 import numpy as np
 
+from eigenfaces import config
 from eigenfaces.align import standardize as standardize_rows
 from eigenfaces.eigenfaces import EigenfaceModel, fit_eigenfaces
 
@@ -80,6 +86,36 @@ def threshold_at_far(stranger_distances: np.ndarray, far: float) -> float:
     return float(d[k]) if k < len(d) else float("inf")
 
 
+def gaussian_window(
+    shape: tuple[int, int] = config.CROP_SHAPE, sigma: tuple[float, float] = (40.0, 30.0)
+) -> np.ndarray:
+    """2-D Gaussian window centred on the image: the paper's "eliminating the background".
+
+    ``w(r, c) = exp(-1/2 (r² / σy² + c² / σx²))`` with ``r`` and ``c`` measured from the centre
+    ``((h - 1) / 2, (w - 1) / 2)``. Multiplying an aligned crop by it keeps the face and fades
+    out the background towards the edges.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        ``(height, width)`` of the window.
+    sigma : tuple of float
+        ``(σy, σx)`` in pixels of a 112 x 92 crop; scaled to ``shape`` as ``σy · h / 112`` and
+        ``σx · w / 92``.
+
+    Returns
+    -------
+    np.ndarray
+        ``(height, width)`` float64 window with values in (0, 1], largest at the centre.
+    """
+    height, width = shape
+    sigma_y = sigma[0] * height / config.CROP_SHAPE[0]
+    sigma_x = sigma[1] * width / config.CROP_SHAPE[1]
+    r = np.arange(height) - (height - 1) / 2
+    c = np.arange(width) - (width - 1) / 2
+    return np.exp(-0.5 * (r[:, None] ** 2 / sigma_y**2 + c[None, :] ** 2 / sigma_x**2))
+
+
 @dataclass(frozen=True)
 class Prediction:
     """Result for one image.
@@ -124,6 +160,11 @@ class EigenfaceRecognizer:
         Threshold on the distance to the nearest class (the paper's ``θ_ε``).
     theta_face : float
         Threshold on the distance from face space.
+    window : np.ndarray, optional
+        Weights the size of one image (for example :func:`gaussian_window`), stored flattened
+        as ``window``. Every image is multiplied by it before standardisation, in
+        :meth:`prepare`; so face space, the references, the calibration and the distance from
+        face space all see the windowed images. Only for aligned crops.
     """
 
     def __init__(
@@ -134,6 +175,7 @@ class EigenfaceRecognizer:
         standardize: bool = True,
         theta_class: float = np.inf,
         theta_face: float = np.inf,
+        window: np.ndarray | None = None,
     ) -> None:
         if rule not in RULES:
             raise ValueError(f"unknown rule {rule!r}; use one of {RULES}")
@@ -145,6 +187,7 @@ class EigenfaceRecognizer:
         self.standardize = standardize
         self.theta_class = theta_class
         self.theta_face = theta_face
+        self.window = None if window is None else np.asarray(window, dtype=np.float64).ravel()
         self.model: EigenfaceModel | None = None
         self.references: np.ndarray | None = None
         self.reference_labels: np.ndarray | None = None
@@ -152,7 +195,7 @@ class EigenfaceRecognizer:
     # -- preparation and face space ---------------------------------------------------------
 
     def prepare(self, X: np.ndarray) -> np.ndarray:
-        """Images as rows ``(n, D)``, standardised if ``standardize`` is set.
+        """Images as rows ``(n, D)``: multiplied by ``window`` (if set), then standardised.
 
         Parameters
         ----------
@@ -163,11 +206,21 @@ class EigenfaceRecognizer:
         -------
         np.ndarray
             ``(n, D)`` float64 rows.
+
+        Raises
+        ------
+        ValueError
+            If the images do not have the size of ``window``.
         """
         X = np.asarray(X, dtype=np.float64)
         if X.ndim == 3:
             X = X.reshape(len(X), -1)
         X = np.atleast_2d(X)
+        if self.window is not None:
+            if X.shape[1] != self.window.size:
+                raise ValueError(f"images have {X.shape[1]} pixels, the window "
+                                 f"{self.window.size}")
+            X = X * self.window
         return standardize_rows(X) if self.standardize else X
 
     def _fitted(self) -> EigenfaceModel:

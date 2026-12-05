@@ -1,7 +1,13 @@
 """Live webcam demo: ``eigenfaces-demo``.
 
-Recognises the people in front of the camera with Improved Eigenfaces (standardised crops,
-cosine distance, 1-NN) and rejects strangers and non-faces with the two thresholds of the paper:
+Recognises the people in front of the camera with Improved Eigenfaces and rejects strangers and
+non-faces with the two thresholds of the paper. The pipeline for every frame:
+
+1. locate the face (YuNet or our face map) and cut out an aligned 112 x 92 grey crop;
+2. multiply the crop by the paper's Gaussian window, σ = (40, 30) pixels, centred on the face
+   ("eliminating the background"; ``--no-window`` switches it off);
+3. standardise the crop (zero mean, unit standard deviation) and project it into face space;
+4. find the nearest enrolled image (cosine distance, 1-NN) and apply the thresholds:
 
 - ``θ_class`` (distance to the nearest enrolled image) is calibrated at a target false accept
   rate (``--far``) on strangers: the aligned AT&T faces and the enrolled people mistaken for
@@ -13,7 +19,8 @@ Faces are located by YuNet (a helper that only finds faces) or by our own face-m
 
 People are enrolled live (keys 1-9 for the names given with ``--people``) or from their photos
 in ``data/team`` (``--from-photos``). ``--headless`` runs without a window and prints one line per
-frame, for tests with ``--video``.
+frame, for tests with ``--video``; ``--log FILE`` writes the same lines to a file, also in the
+live window, so that a live test can be evaluated afterwards.
 """
 
 import argparse
@@ -21,9 +28,10 @@ import sys
 import time
 import unicodedata
 from collections import Counter, deque
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TextIO
 
 import cv2
 import numpy as np
@@ -34,7 +42,14 @@ from eigenfaces.camera import CameraError, FrameSource
 from eigenfaces.data import load_att_aligned_cached, load_person_photos, read_roles, write_image
 from eigenfaces.eigenfaces import fit_eigenfaces
 from eigenfaces.face_map import Box, FaceMapDetector, box_sum
-from eigenfaces.recognition import NOT_A_FACE, UNKNOWN, EigenfaceRecognizer, Prediction
+from eigenfaces.recognition import (
+    NOT_A_FACE,
+    UNKNOWN,
+    EigenfaceRecognizer,
+    Prediction,
+    gaussian_window,
+    pairwise_distances,
+)
 from eigenfaces.yunet import YuNet
 
 DETECTOR_WINDOW = (28, 23)  # (h, w) of the face space of our detector: 112 x 92 / 4
@@ -123,8 +138,12 @@ def build_recognizer(
     background: np.ndarray,
     n_components: int = 30,
     far: float = 0.01,
+    window: bool = True,
 ) -> EigenfaceRecognizer | None:
     """Fit Improved Eigenfaces to the enrolled people and calibrate both thresholds.
+
+    With ``window`` every crop (enrolled, background and query) is multiplied by the paper's
+    Gaussian window σ = (40, 30) before standardisation (:func:`gaussian_window`).
 
     ``θ_class`` accepts at most a share ``far`` of the strangers: the background faces and the
     enrolled people mistaken for each other (impostors); it is pulled towards the genuine
@@ -142,6 +161,8 @@ def build_recognizer(
         Number of eigenfaces ``M'``.
     far : float
         Target false accept rate.
+    window : bool
+        Use the Gaussian window.
 
     Returns
     -------
@@ -153,7 +174,8 @@ def build_recognizer(
         return None
     X = np.concatenate(list(people.values()))
     y = np.concatenate([[name] * len(crops) for name, crops in people.items()])
-    recognizer = EigenfaceRecognizer(n_components, "cosine", "1nn", standardize=True)
+    mask = gaussian_window(X.shape[1:]) if window else None
+    recognizer = EigenfaceRecognizer(n_components, "cosine", "1nn", standardize=True, window=mask)
     recognizer.fit(X, y, background=background)
     strangers = recognizer.match(background)[1]
     impostors = recognizer.impostor_distances(X, y)
@@ -161,7 +183,8 @@ def build_recognizer(
     recognizer.calibrate([strangers, impostors], far, genuine=genuine)
     dffs = recognizer.model.distance_from_face_space(recognizer.prepare(X))
     recognizer.theta_face = THETA_FACE_FACTOR * float(np.percentile(dffs, 99))
-    print(f"theta_class = {recognizer.theta_class:.4f} (FAR {100 * far:g} %), "
+    print(f"face space rebuilt (Gaussian window {'on' if window else 'off'}): "
+          f"theta_class = {recognizer.theta_class:.4f} (FAR {100 * far:g} %), "
           f"theta_face = {recognizer.theta_face:.2f}", flush=True)
     return recognizer
 
@@ -245,9 +268,14 @@ class FrameResult:
     label : str
         Shown label: majority of the last frames, or the enrolment status.
     reconstruction : np.ndarray or None
-        The crop rebuilt from face space (in the crop's grey levels).
+        The crop as the model sees it (after the window and standardisation), rebuilt from
+        face space and shown in the grey levels of the windowed crop.
     eps_map : float
         Distance from face space of our detector's window (NaN with YuNet).
+    enrolling : str or None
+        Name of the person being enrolled in this frame.
+    per_person : dict
+        ``{name: distance}`` to each enrolled person's nearest enrolment image.
     """
 
     box: Box | None = None
@@ -257,6 +285,8 @@ class FrameResult:
     label: str = ""
     reconstruction: np.ndarray | None = None
     eps_map: float = float("nan")
+    enrolling: str | None = None
+    per_person: dict[str, float] = field(default_factory=dict)
 
 
 class Demo:
@@ -276,6 +306,8 @@ class Demo:
         Target false accept rate of ``θ_class``.
     use_face_map : bool
         Start with our face-map detector instead of YuNet.
+    use_window : bool
+        Multiply the crops by the paper's Gaussian window (see :func:`build_recognizer`).
     """
 
     def __init__(
@@ -286,6 +318,7 @@ class Demo:
         n_components: int = 30,
         far: float = 0.01,
         use_face_map: bool = False,
+        use_window: bool = True,
     ) -> None:
         self.background = background
         self.yunet = yunet
@@ -293,6 +326,7 @@ class Demo:
         self.n_components = n_components
         self.far = far
         self.use_face_map = use_face_map
+        self.use_window = use_window
         self.enrolled: dict[str, np.ndarray] = {}
         self.recognizer: EigenfaceRecognizer | None = None
         self.face_map = build_face_map_detector(background)
@@ -320,7 +354,7 @@ class Demo:
     def rebuild(self) -> None:
         """Rebuild the recognizer and our detector from the enrolled people."""
         self.recognizer = build_recognizer(self.enrolled, self.background, self.n_components,
-                                           self.far)
+                                           self.far, window=self.use_window)
         self.face_map = build_face_map_detector(self.background, self.enrolled or None)
         self.builds += 1
         self.reset_tracking()
@@ -363,6 +397,7 @@ class Demo:
         grey = to_grey(frame)
         self._motion.append(cv2.resize(grey, MOTION_SIZE, interpolation=cv2.INTER_AREA))
         result = self._locate(frame, grey)
+        result.enrolling = self.enrolling
         if result.crop is None:
             if self.enrolling:
                 result.label = f"enrolling {self.enrolling} {len(self._enrol_crops)}/{ENROL_CROPS}"
@@ -385,7 +420,17 @@ class Demo:
             result.prediction = prediction
             result.label = majority(self._labels)
             result.reconstruction = self._reconstruct(result.crop)
+            result.per_person = self._per_person(result.crop)
         return result
+
+    def _per_person(self, crop: np.ndarray) -> dict[str, float]:
+        """Distance of a crop to each enrolled person's nearest reference."""
+        rec = self.recognizer
+        if rec is None or rec.references is None:
+            return {}
+        d = pairwise_distances(rec.weights(crop[None]), rec.references, rec.metric)[0]
+        labels = rec.reference_labels
+        return {str(name): float(d[labels == name].min()) for name in dict.fromkeys(labels)}
 
     def _locate(self, frame: np.ndarray, grey: np.ndarray) -> FrameResult:
         """Find the face box and its 112 x 92 crop with the active detector."""
@@ -427,13 +472,17 @@ class Demo:
         return FrameResult(box=self._track, crop=crop_box(grey, self._track), eps_map=eps)
 
     def _reconstruct(self, crop: np.ndarray) -> np.ndarray | None:
-        """Rebuild a crop from face space, in the grey levels of the crop."""
-        if self.recognizer is None or self.recognizer.model is None:
+        """Rebuild the crop as the model sees it (after window and standardisation).
+
+        The result is shown in the grey levels of the windowed crop.
+        """
+        rec = self.recognizer
+        if rec is None or rec.model is None:
             return None
-        model = self.recognizer.model
-        rebuilt = model.reconstruct(model.project(self.recognizer.prepare(crop[None])))[0]
-        if self.recognizer.standardize:
-            rebuilt = rebuilt * crop.std() + crop.mean()
+        rebuilt = rec.model.reconstruct(rec.model.project(rec.prepare(crop[None])))[0]
+        seen = crop.ravel() if rec.window is None else crop.ravel() * rec.window
+        if rec.standardize:
+            rebuilt = rebuilt * seen.std() + seen.mean()
         return np.clip(rebuilt.reshape(crop.shape), 0.0, 1.0)
 
 
@@ -477,6 +526,8 @@ def draw_view(frame: np.ndarray, result: FrameResult, demo: Demo, fps: float) ->
             cv2.line(view, (x, eye_y), (x + w, eye_y), _YELLOW, 1, cv2.LINE_AA)
         if result.label:
             _text(view, result.label, (x, max(25, y - 10)), color, 0.8)
+    else:
+        _text(view, "no face", (10, 30), _GREY, 0.8)
     if demo.enrolling:
         _text(view, "move your head slowly", (10, view.shape[0] - 20), _YELLOW, 0.7)
     elif result.guide:
@@ -484,7 +535,7 @@ def draw_view(frame: np.ndarray, result: FrameResult, demo: Demo, fps: float) ->
         _text(view, "face in the box, eyes on the line, then press 1", (10, view.shape[0] - 45),
               _YELLOW, 0.6)
         _text(view, f"(key 1 enrols {first})", (10, view.shape[0] - 20), _YELLOW, 0.5)
-    _text(view, f"{demo.detector_name}   {fps:.1f} FPS", (10, 25), _WHITE, 0.6)
+    _text(view, f"{demo.detector_name}   {fps:.1f} FPS", (10, view.shape[0] - 70), _WHITE, 0.6)
     return view
 
 
@@ -553,20 +604,65 @@ def draw_panel(result: FrameResult, demo: Demo, height: int) -> np.ndarray:
 # -- running ------------------------------------------------------------------------------------
 
 
-def run_headless(demo: Demo, source: FrameSource, max_frames: int | None) -> None:
-    """Run without a window and print one line per frame: label, distance and ε."""
+def frame_line(number: int, result: Mapping, theta_class: float) -> str:
+    """One line per frame for ``--headless`` and ``--log``.
+
+    Example: ``frame   12: levent  d=0.036 dffs=23.9 theta=0.190 levent=0.036 ozan=0.311``
+    (label, distance to the nearest enrolled image, distance from face space, ``θ_class`` and
+    the distance to every enrolled person). Without a face box the line ends with ``no face``,
+    while enrolling with ``enrolling <name>``.
+
+    Parameters
+    ----------
+    number : int
+        Frame number.
+    result : Mapping
+        The fields of a :class:`FrameResult` (``vars(result)``): ``box``, ``enrolling``,
+        ``label``, ``prediction`` and ``per_person``.
+    theta_class : float
+        Current ``θ_class``.
+
+    Returns
+    -------
+    str
+        The line, without a line break.
+    """
+    head = f"frame {number:4d}: "
+    if result["box"] is None:
+        return head + "no face"
+    if result.get("enrolling"):
+        return head + f"enrolling {result['enrolling']}"
+    prediction = result.get("prediction")
+    if prediction is None:
+        return head + (result.get("label") or "-")
+    people = " ".join(f"{name}={d:.3f}" for name, d in result.get("per_person", {}).items())
+    line = (f"{head}{result['label']}  d={prediction.distance:.3f} dffs={prediction.dffs:.1f} "
+            f"theta={theta_class:.3f}")
+    return f"{line} {people}" if people else line
+
+
+def _theta_class(demo: Demo) -> float:
+    """Return the current ``θ_class`` (NaN before anybody is enrolled)."""
+    return demo.recognizer.theta_class if demo.recognizer is not None else float("nan")
+
+
+def run_headless(
+    demo: Demo, source: FrameSource, max_frames: int | None, log: TextIO | None = None
+) -> None:
+    """Run without a window and print one line per frame (:func:`frame_line`)."""
     index = 0
     while max_frames is None or index < max_frames:
         result = demo.step(source.read())
         index += 1
-        pred = result.prediction
-        label = (result.label or "none").replace(" ", "_")
-        d = pred.distance if pred else float("nan")
-        dffs = pred.dffs if pred else float("nan")
-        print(f"frame {index:04d}: {label} d={d:.4f} dffs={dffs:.2f}", flush=True)
+        line = frame_line(index, vars(result), _theta_class(demo))
+        print(line, flush=True)
+        if log is not None:
+            log.write(line + "\n")
 
 
-def run_window(demo: Demo, source: FrameSource, max_frames: int | None) -> None:
+def run_window(
+    demo: Demo, source: FrameSource, max_frames: int | None, log: TextIO | None = None
+) -> None:
     """Show the demo window and handle the keys until Q / ESC or the window is closed."""
     cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
     syncing = {"now": False}
@@ -581,6 +677,8 @@ def run_window(demo: Demo, source: FrameSource, max_frames: int | None) -> None:
         frame = source.read()
         result = demo.step(frame)
         index += 1
+        if log is not None:
+            log.write(frame_line(index, vars(result), _theta_class(demo)) + "\n")
         now = time.perf_counter()
         fps = 1.0 / max(now - last, 1e-6) if fps == 0 else 0.9 * fps + 0.1 / max(now - last, 1e-6)
         last = now
@@ -651,10 +749,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="target false accept rate of theta_class (default 0.01)")
     parser.add_argument("--face-map", action="store_true",
                         help="start with our face-map detector instead of YuNet")
+    parser.add_argument("--no-window", action="store_true",
+                        help="do not multiply the crops by the paper's Gaussian window")
     parser.add_argument("--headless", action="store_true",
                         help="no window: print one line per frame (for tests)")
     parser.add_argument("--max-frames", type=int, default=None,
                         help="stop after this many frames")
+    parser.add_argument("--log", type=Path, default=None, metavar="FILE",
+                        help="write one line per frame to FILE (utf-8), also in the window")
     args = parser.parse_args(argv)
     if len(args.people) > 9:
         parser.error("at most 9 people (keys 1-9)")
@@ -667,7 +769,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"eigenfaces-demo: {error}", file=sys.stderr)
         return 1
     background, _ = load_att_aligned_cached(detector=yunet)
-    demo = Demo(background, yunet, args.people, args.components, args.far, args.face_map)
+    demo = Demo(background, yunet, args.people, args.components, args.far, args.face_map,
+                use_window=not args.no_window)
     if args.from_photos:
         enrol_from_photos(demo)
 
@@ -676,17 +779,24 @@ def main(argv: list[str] | None = None) -> int:
     except (CameraError, FileNotFoundError) as error:
         print(f"eigenfaces-demo: {error}", file=sys.stderr)
         return 1
+    log = None
     try:
+        if args.log is not None:
+            args.log.parent.mkdir(parents=True, exist_ok=True)
+            log = args.log.open("w", encoding="utf-8")
         with source:
             if args.headless:
-                run_headless(demo, source, args.max_frames)
+                run_headless(demo, source, args.max_frames, log)
             else:
-                run_window(demo, source, args.max_frames)
+                run_window(demo, source, args.max_frames, log)
     except CameraError as error:
         print(f"eigenfaces-demo: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         cv2.destroyAllWindows()
+    finally:
+        if log is not None:
+            log.close()
     return 0
 
 
