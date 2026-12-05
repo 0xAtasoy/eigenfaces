@@ -1,0 +1,9 @@
+# Binary files: never convert line endings (core.autocrlf would corrupt some AT&T .pgm images)
+*.pgm   binary
+*.jpg   binary
+*.jpeg  binary
+*.png   binary
+*.onnx  binary
+*.npz   binary
+*.pdf   binary
+*.mp4   binary

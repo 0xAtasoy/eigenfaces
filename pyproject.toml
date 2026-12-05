@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eigenfaces-inf605"
+version = "0.1.0"
+description = "Eigenfaces (Turk & Pentland, 1991): implementation, experiments and a live webcam demo (INF605, Group 17)."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+authors = [{ name = "INF605 Group 17" }]
+dependencies = [
+    "numpy==2.2.6",
+    "scipy==1.15.3",
+    "matplotlib==3.10.3",
+    "opencv-python==4.11.0.86",
+    "scikit-learn==1.6.1",
+    "scikit-image==0.25.2",
+    "pandas==2.2.3",
+    "jupyterlab==4.4.3",
+    "ipykernel==6.29.5",
+    "nbclient==0.10.2",
+    "nbformat==5.10.4",
+]
+
+[project.optional-dependencies]
+arcface = ["onnxruntime==1.21.1"]
+
+[project.scripts]
+eigenfaces-capture = "eigenfaces.capture:main"
+eigenfaces-demo = "eigenfaces.demo:main"
+
+[dependency-groups]
+dev = ["pytest==8.3.5", "ruff==0.11.13"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-include = ["*.ipynb"]
+extend-exclude = ["data", "models", "results", "notebooks/*.executed.ipynb"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "N", "D"]
+ignore = ["N803", "N806", "D100", "D104", "D105", "D107"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D103"]
+"*.ipynb" = ["E402", "D103"]
