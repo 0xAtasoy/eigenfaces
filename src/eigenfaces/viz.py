@@ -19,6 +19,10 @@ METHOD_COLORS: dict[str, str] = {
     "sklearn PCA": "#f2a600",
 }
 
+# Colours for data groups (not methods), always taken in this fixed order: slots 1-6 of the
+# same validated categorical palette (blue, orange, aqua, yellow, magenta, green).
+CATEGORICAL: tuple[str, ...] = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17")
+
 CROP_PIXELS = config.CROP_SHAPE[0] * config.CROP_SHAPE[1]  # length D of a flat image row
 
 

@@ -9,7 +9,9 @@ live webcam demo. Python 3.12, managed with `uv` (`uv sync`, `uv run ...`).
   convolution). scikit-learn / scikit-image / ONNX are allowed **only** in
   `src/eigenfaces/baselines.py` and in notebook comparison cells. OpenCV is used for image I/O,
   colour conversion, resizing, warping, the camera, drawing, and the YuNet helper
-  (`cv2.FaceDetectorYN`, face location only).
+  (`cv2.FaceDetectorYN`, face location only). `src/eigenfaces/transforms.py` may use SciPy
+  (`ndimage`) and scikit-image to *change test images*, and the notebook may use `skimage.data` as
+  a source of non-face images; neither is part of the method.
 - Code in `src/eigenfaces/` (imported by the notebook, the demo and the capture tool); English
   names, type hints, NumPy-style docstrings, PEP 8 with line length 100 (`uv run ruff check .`).
 - Images are rows of a matrix `X` (n, D) everywhere except where the paper's column matrix `A`
