@@ -14,7 +14,7 @@ The people are AT&T subjects s1, s2 and s3. Each face is enlarged 2.6x and place
   (``cv2.flip(..., 1)``) as the capture tool does;
 - ``data/team/roles.json``: alice and bob enrolled, carol unknown;
 - ``session.avi``: an MJPG video (as an ordinary camera records it, not mirrored) of images 6-10
-  of each person, one second per image.
+  of each person, 6 frames (0.6 s) per image: 30 frames per person.
 
 The AT&T images and the YuNet model are copied from the repository into ``<root>`` if they are
 missing, so that ``<root>`` is a complete project folder.
@@ -38,7 +38,7 @@ FACE_SCALE = 2.6
 NOISE_STD = 25.0
 VIDEO_IMAGES = range(6, 11)  # AT&T images 6..10 of each person
 VIDEO_FPS = 10
-FRAMES_PER_IMAGE = 10
+FRAMES_PER_IMAGE = 6  # 5 images x 6 frames = 30 frames per person
 
 
 def compose(face: np.ndarray, offset: tuple[int, int], rng: np.random.Generator) -> np.ndarray:

@@ -18,10 +18,11 @@ dist/
 data/team/*
 !data/team/.gitkeep
 
-# ----- Generated results (the folders are kept with .gitkeep) -----
+# ----- Generated results (demo screenshots show faces) (the folders are kept with .gitkeep) -----
 results/figures/*.png
 results/tables/*.csv
 results/cache/
+results/demo_*.png
 notebooks/*.executed.ipynb
 
 # ----- Optional ArcFace model (downloaded at run time) -----
