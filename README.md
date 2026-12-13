@@ -147,6 +147,16 @@ restricted to where the picture moves (as the paper does). It is our method, not
 detector: on still photos it is much less reliable than YuNet (notebook 5.5), which stays the
 default.
 
+**The room space (our extension, not in the paper).** Distance from face space alone often prefers
+a piece of wall or furniture to the real face. While enrolling, the demo therefore also cuts
+random windows *beside* the face out of the same frames and builds a second eigenspace from them,
+the space of the room. The detector then looks for the smallest $\varepsilon^2 -
+\varepsilon_\text{room}^2$ (near face space **and** far from the room space) and reports
+**no face** if it is above a threshold halfway between the enrolled faces and the most face-like
+room windows. So enrol in the room where the demo runs, with nobody else in the picture; after
+moving to another room press **R** and enrol again. `--from-photos` learns the room of the
+photos, not the one in front of the camera.
+
 **Class script.**
 
 1. `uv run eigenfaces-demo --people <member1> <member2>` on the instructor's camera.
@@ -257,7 +267,8 @@ src/eigenfaces/
   eigenfaces.py                face space: small-matrix trick, projection, distance from face space
   recognition.py               EigenfaceRecognizer: nearest class, four cases, calibration,
                                Gaussian window
-  face_map.py                  face map (Eq. 15 corrected, normalised windows), FaceMapDetector
+  face_map.py                  face map (Eq. 15 corrected, normalised windows), FaceMapDetector,
+                               room space
   evaluation.py                splits, cross-validation, one-SE rule, open-set rates, DET
   align.py                     grey conversion, similarity transform, alignment, standardisation
   data.py                      AT&T and team photo loading, roles.json
@@ -300,8 +311,8 @@ uv run ruff check .
 uv run python scripts/run_notebook.py
 ```
 
-The 48 tests include `tests/test_demo_headless.py`, which runs the whole demo without a camera
-on the synthetic video, `tests/test_enrolment.py` (the guided enrolment) and
+The 53 tests include `tests/test_demo_headless.py`, which runs the whole demo without a camera
+on the synthetic video, `tests/test_enrolment.py` (the guided enrolment), `tests/test_room.py` (the room space) and
 `tests/test_window.py` (the Gaussian window, the per-frame line and "no face" on an empty scene).
 
 ## AI tools

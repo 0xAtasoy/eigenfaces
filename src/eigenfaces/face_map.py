@@ -33,6 +33,10 @@ from eigenfaces.eigenfaces import EigenfaceModel
 
 Box = tuple[float, float, float, float]  # (x, y, w, h) in pixels
 
+FACE_HEIGHTS = (150, 180, 215, 255, 300, 355, 420, 480)  # face sizes searched, frame pixels
+ROOM_MAX_IOU = 0.2  # a window that overlaps the face more than this is not "room"
+ROOM_MIN_STD = 0.03  # flatter windows are skipped by the detector anyway
+
 _CHUNK = 512  # windows per batch in the brute-force references (limits memory)
 _ZERO_SUM_TOL = 1e-6  # |sum| of Ψ̃ or u_i (per pixel) above which a model is not standardised
 
@@ -279,11 +283,75 @@ def best_location(face_map: np.ndarray) -> tuple[int, int]:
     return int(row), int(col)
 
 
+def box_iou(a: Box, b: Box) -> float:
+    """Intersection over union of two ``(x, y, w, h)`` boxes, in [0, 1]."""
+    w = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+    h = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    return w * h / (a[2] * a[3] + b[2] * b[3] - w * h)
+
+
+def room_windows(
+    grey: np.ndarray,
+    face: Box,
+    window: tuple[int, int],
+    rng: np.random.Generator,
+    per_height: int = 6,
+    face_heights: Sequence[float] = FACE_HEIGHTS,
+) -> np.ndarray:
+    """Random windows of a frame that do NOT show the face: examples of the room.
+
+    They are cut at the sizes :class:`FaceMapDetector` searches, so they are the windows that it
+    could mistake for a face. Parts of the face count as room too: an eye is not a face.
+
+    Parameters
+    ----------
+    grey : np.ndarray
+        ``(H, W)`` frame with one face.
+    face : tuple of float
+        ``(x, y, w, h)`` of the face; windows with an IoU above 0.2 with it are left out.
+    window : tuple of int
+        ``(h, w)`` window size of the detector.
+    rng : np.random.Generator
+        Random positions.
+    per_height : int
+        Windows tried for every face height.
+    face_heights : sequence of float
+        Face heights in frame pixels.
+
+    Returns
+    -------
+    np.ndarray
+        ``(n, h * w)`` standardised windows as rows.
+    """
+    frame = to_grey(grey)
+    h, w = window
+    height, width = frame.shape
+    rows = []
+    for face_height in face_heights:
+        scale = h / face_height
+        small = _resize(frame, (round(width * scale), round(height * scale)))
+        if small.shape[0] < h or small.shape[1] < w:
+            continue
+        for _ in range(per_height):
+            r = int(rng.integers(small.shape[0] - h + 1))
+            c = int(rng.integers(small.shape[1] - w + 1))
+            box = (c / scale, r / scale, w / scale, h / scale)
+            patch = small[r:r + h, c:c + w]
+            if box_iou(box, face) <= ROOM_MAX_IOU and patch.std() >= ROOM_MIN_STD:
+                rows.append(patch.ravel())
+    return standardize(np.stack(rows)) if rows else np.empty((0, h * w))
+
+
 class FaceMapDetector:
     """Multi-scale face detector: the window-normalised face map at several face sizes.
 
     For every expected face height the frame is resized so that a face of that height fits the
     face-space window; the smallest distance from face space over all positions and sizes wins.
+
+    Our extension (not in the paper): with a ``room`` model, a second eigenspace built from
+    windows of the room (:func:`room_windows`), the smallest ``ε² − ε_room²`` wins instead. A
+    window must then be near face space AND far from the space of the room. The distance from face
+    space alone often prefers a smooth piece of wall or furniture to the real face.
 
     Parameters
     ----------
@@ -299,27 +367,63 @@ class FaceMapDetector:
         Windows with a smaller standard deviation (flat, e.g. a white wall) are skipped.
     min_prior_share : float
         With a prior map, windows whose central region has a smaller mean prior are skipped.
+    room : EigenfaceModel, optional
+        Eigenspace of standardised room windows of the same size.
     """
 
     def __init__(
         self,
         model: EigenfaceModel,
         window: tuple[int, int],
-        face_heights: Sequence[float] = (150, 180, 215, 255, 300, 355, 420, 480),
+        face_heights: Sequence[float] = FACE_HEIGHTS,
         threshold: float = np.inf,
         min_std: float = 0.03,
         min_prior_share: float = 0.25,
+        room: EigenfaceModel | None = None,
     ) -> None:
         h, w = (int(v) for v in window)
         if model.mean.shape != (h * w,):
             raise ValueError(f"model has {model.mean.size} pixels, window {h} x {w} has {h * w}")
         _check_standardised(model)
+        if room is not None:
+            if room.mean.shape != model.mean.shape:
+                raise ValueError("the room model and the face model need the same window")
+            _check_standardised(room)
         self.model = model
+        self.room = room
         self.window = (h, w)
         self.face_heights = tuple(float(fh) for fh in face_heights)
         self.threshold = float(threshold)
         self.min_std = float(min_std)
         self.min_prior_share = float(min_prior_share)
+
+    def calibrate(self, faces: np.ndarray, room: np.ndarray) -> float:
+        """Set the threshold between the scores of known faces and of room windows.
+
+        It lies halfway between the median score of the faces and the 1st percentile of the room
+        windows (the room windows that look most like a face).
+
+        Parameters
+        ----------
+        faces : np.ndarray
+            ``(n, h * w)`` standardised face crops.
+        room : np.ndarray
+            ``(m, h * w)`` standardised room windows.
+
+        Returns
+        -------
+        float
+            The new threshold.
+        """
+        if self.room is None:
+            raise ValueError("calibrate() needs a detector with a room model")
+
+        def scores(rows: np.ndarray) -> np.ndarray:
+            return (self.model.distance_from_face_space(rows) ** 2
+                    - self.room.distance_from_face_space(rows) ** 2)
+
+        self.threshold = float(np.median(scores(faces)) + np.percentile(scores(room), 1)) / 2
+        return self.threshold
 
     def scan(
         self,
@@ -336,8 +440,8 @@ class FaceMapDetector:
         prior : np.ndarray, optional
             ``(H, W)`` map with values in [0, 1] (e.g. where the picture moves). Windows whose
             central region (rows ``h/4 … 3h/4``, columns ``w/5 … 4w/5``) has a mean prior below
-            ``min_prior_share`` are skipped; if that leaves no window, the frame is searched
-            again without the prior.
+            ``min_prior_share`` are skipped; if that leaves no window below the threshold, the
+            frame is searched again without the prior.
         near : tuple of float, optional
             ``(x, y, w, h)`` of the previous face (tracking): only face heights within
             ``0.75 … 1.34`` times its height, and windows whose centre lies within half a box of
@@ -349,20 +453,26 @@ class FaceMapDetector:
             ``(x, y, w, h)`` of the best window in frame pixels, ``None`` if no window was
             searched.
         eps : float
-            Its distance from face space ``ε`` (``inf`` without a box).
+            Its distance from face space ``ε``, or ``ε² − ε_room²`` with a room model
+            (``inf`` without a box).
         """
         frame = to_grey(grey)
         if prior is not None:
             prior = np.ascontiguousarray(prior, dtype=np.float64)
             if prior.shape != frame.shape:
                 raise ValueError(f"prior has shape {prior.shape}, frame {frame.shape}")
-            box, eps2 = self._search(frame, prior, near)
-            if box is not None:
-                return box, float(np.sqrt(eps2))
-        box, eps2 = self._search(frame, None, near)
-        if box is None:
-            return None, np.inf
-        return box, float(np.sqrt(eps2))
+            box, score = self._search(frame, prior, near)
+            if box is not None and score <= self.threshold:
+                return box, score
+        return self._search(frame, None, near)
+
+    def _score_map(self, small: np.ndarray) -> np.ndarray:
+        """Score of every window (small = face): ``ε``, or ``ε² − ε_room²`` with a room model."""
+        eps2 = face_map_normalized(small, self.model, self.window, self.min_std)
+        if self.room is None:
+            return np.sqrt(eps2)
+        room2 = face_map_normalized(small, self.room, self.window, self.min_std)
+        return np.subtract(eps2, room2, out=np.full_like(eps2, np.inf), where=np.isfinite(eps2))
 
     def detect(
         self,
@@ -394,14 +504,14 @@ class FaceMapDetector:
     def _search(
         self, frame: np.ndarray, prior: np.ndarray | None, near: Box | None
     ) -> tuple[Box | None, float]:
-        """Return the best box and its ``ε²`` (``(None, inf)`` if every window was skipped)."""
+        """Return the best box and its score (``(None, inf)`` if every window was skipped)."""
         h, w = self.window
         height, width = frame.shape
         heights = self.face_heights
         if near is not None:
             heights = tuple(fh for fh in heights if 0.75 * near[3] <= fh <= 1.34 * near[3])
         best_box: Box | None = None
-        best_eps2 = np.inf
+        best_score = np.inf
         for face_height in heights:
             scale = h / face_height
             size = (round(width * scale), round(height * scale))  # (W', H') for cv2
@@ -409,20 +519,20 @@ class FaceMapDetector:
                 continue
             small = _resize(frame, size)
             sx, sy = size[0] / width, size[1] / height  # exact per-axis factors
-            eps2 = face_map_normalized(small, self.model, self.window, self.min_std)
+            scores = self._score_map(small)
             if prior is not None:
-                eps2[self._central_prior(_resize(prior, size)) < self.min_prior_share] = np.inf
+                scores[self._central_prior(_resize(prior, size)) < self.min_prior_share] = np.inf
             if near is not None:
-                ys, xs = np.indices(eps2.shape)
+                ys, xs = np.indices(scores.shape)
                 nx, ny, nw, nh = near
                 off_x = np.abs((xs + w / 2) / sx - (nx + nw / 2)) > nw / 2
                 off_y = np.abs((ys + h / 2) / sy - (ny + nh / 2)) > nh / 2
-                eps2[off_x | off_y] = np.inf
-            row, col = best_location(eps2)
-            if eps2[row, col] < best_eps2:
-                best_eps2 = float(eps2[row, col])
+                scores[off_x | off_y] = np.inf
+            row, col = best_location(scores)
+            if scores[row, col] < best_score:
+                best_score = float(scores[row, col])
                 best_box = (col / sx, row / sy, w / sx, h / sy)
-        return best_box, best_eps2
+        return best_box, best_score
 
     def _central_prior(self, prior: np.ndarray) -> np.ndarray:
         """Mean prior over the central region of every window, as a face-map-sized array."""

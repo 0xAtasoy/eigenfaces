@@ -42,9 +42,15 @@ import numpy as np
 from eigenfaces import config
 from eigenfaces.align import align_face, crop_box, outside_fraction, standardize, to_grey
 from eigenfaces.camera import CameraError, FrameSource
-from eigenfaces.data import load_att_aligned_cached, load_person_photos, read_roles, write_image
+from eigenfaces.data import (
+    load_att_aligned_cached,
+    load_person_photos,
+    read_image,
+    read_roles,
+    write_image,
+)
 from eigenfaces.eigenfaces import fit_eigenfaces
-from eigenfaces.face_map import Box, FaceMapDetector, box_sum
+from eigenfaces.face_map import Box, FaceMapDetector, box_sum, room_windows
 from eigenfaces.recognition import (
     NOT_A_FACE,
     UNKNOWN,
@@ -59,6 +65,8 @@ DETECTOR_WINDOW = (28, 23)  # (h, w) of the face space of our detector: 112 x 92
 MIN_STD_FLOOR = 0.04  # a plain wall on our webcam: grey-level std 0.04-0.09, a face 0.17-0.21
 MIN_STD_SHARE = 0.55  # min_std = max(floor, share x median std of the enrolled crops)
 MIN_STD_NO_ENROLMENT = 0.08
+ROOM_COMPONENTS = 20  # eigenvectors of the room space of our detector
+ROOM_MIN_WINDOWS = 100  # fewer room windows: no room space
 THETA_FACE_FACTOR = 1.6  # θ_face = factor x 99th percentile of the enrolled crops' ε
 GUIDE_HEIGHT = 0.62  # height of the guide box as a share of the frame height
 ENROL_PER_STEP = 4  # crops kept for every enrolment instruction (ENROL_STEPS)
@@ -122,6 +130,7 @@ def build_face_map_detector(
     background: np.ndarray,
     enrolled: dict[str, np.ndarray] | None = None,
     n_components: int = 20,
+    room: np.ndarray | None = None,
 ) -> FaceMapDetector:
     """Build our face-map detector from the AT&T crops and the enrolled crops.
 
@@ -134,6 +143,10 @@ def build_face_map_detector(
     grey-level standard deviation of the enrolled 28 x 23 crops)`` (0.08 without enrolment):
     on our webcam a plain wall has a standard deviation of 0.04-0.09, a face 0.17-0.21.
 
+    With ``room`` windows (what the camera sees beside the face, collected while enrolling) the
+    detector also gets an eigenspace of the room and a threshold calibrated on the enrolled faces
+    and the room windows; so it can also say "no face".
+
     Parameters
     ----------
     background : np.ndarray
@@ -142,6 +155,8 @@ def build_face_map_detector(
         ``{name: (m, 112, 92) crops}`` of the enrolled people.
     n_components : int
         Number of eigenfaces.
+    room : np.ndarray, optional
+        ``(m, 28 * 23)`` standardised room windows (:func:`eigenfaces.face_map.room_windows`).
 
     Returns
     -------
@@ -158,7 +173,13 @@ def build_face_map_detector(
         min_std = MIN_STD_NO_ENROLMENT
     training = standardize(np.vstack(rows))
     model = fit_eigenfaces(training, min(n_components, len(training) - 1))
-    return FaceMapDetector(model, DETECTOR_WINDOW, min_std=min_std)
+    if room is None or len(room) < ROOM_MIN_WINDOWS or not enrolled_rows:
+        return FaceMapDetector(model, DETECTOR_WINDOW, min_std=min_std)
+    space = fit_eigenfaces(room)
+    space = space.truncate(min(ROOM_COMPONENTS, space.n_components))
+    detector = FaceMapDetector(model, DETECTOR_WINDOW, min_std=min_std, room=space)
+    detector.calibrate(standardize(stacked), room)
+    return detector
 
 
 def build_recognizer(
@@ -299,7 +320,8 @@ class FrameResult:
         The crop as the model sees it (after the window and standardisation), rebuilt from
         face space and shown in the grey levels of the windowed crop.
     eps_map : float
-        Distance from face space of our detector's window (NaN with YuNet).
+        Score of our detector's window: ``ε``, or ``ε² − ε_room²`` once it knows the room
+        (NaN with YuNet).
     enrolling : str or None
         Name of the person being enrolled in this frame.
     off_frame : bool
@@ -362,6 +384,7 @@ class Demo:
         self.use_face_map = use_face_map
         self.use_window = use_window
         self.enrolled: dict[str, np.ndarray] = {}
+        self.room: dict[str, np.ndarray] = {}  # room windows seen while enrolling each person
         self.recognizer: EigenfaceRecognizer | None = None
         self.face_map = build_face_map_detector(background)
         self.builds = 0  # counts rebuilds, so that the window can sync its trackbar
@@ -369,6 +392,8 @@ class Demo:
         self.enrol_status = ""  # what the enrolment is waiting for, shown in the window
         self._clock = clock
         self._enrol_crops: list[np.ndarray] = []
+        self._enrol_room: list[np.ndarray] = []
+        self._rng = np.random.default_rng(config.SEED)
         self._enrol_step = 0
         self._next_crop_at = 0.0
         self._track: Box | None = None
@@ -383,16 +408,26 @@ class Demo:
 
     # -- enrolment and models ---------------------------------------------------------------
 
-    def add_person(self, name: str, crops: np.ndarray) -> None:
-        """Enrol (or re-enrol) a person from crops, without rebuilding the models."""
+    def add_person(self, name: str, crops: np.ndarray, room: Sequence[np.ndarray] = ()) -> None:
+        """Enrol (or re-enrol) a person from crops, without rebuilding the models.
+
+        ``room`` holds the room windows of the same frames (see :meth:`room_of`).
+        """
         self.enrolled[name] = np.asarray(crops, dtype=np.float64)
+        self.room[name] = np.vstack([np.empty((0, DETECTOR_WINDOW[0] * DETECTOR_WINDOW[1])),
+                                     *room])
         print(f"enrolled {name}: {len(crops)} crops", flush=True)
+
+    def room_of(self, grey: np.ndarray, face: Box) -> np.ndarray:
+        """Random windows beside the face: what our detector must not mistake for a face."""
+        return room_windows(grey, face, DETECTOR_WINDOW, self._rng)
 
     def rebuild(self) -> None:
         """Rebuild the recognizer and our detector from the enrolled people."""
         self.recognizer = build_recognizer(self.enrolled, self.background, self.n_components,
                                            self.far, window=self.use_window)
-        self.face_map = build_face_map_detector(self.background, self.enrolled or None)
+        room = np.vstack(list(self.room.values())) if self.room else None
+        self.face_map = build_face_map_detector(self.background, self.enrolled or None, room=room)
         self.builds += 1
         self.reset_tracking()
 
@@ -403,7 +438,7 @@ class Demo:
             return
         self.enrolling = self.people[key - 1]
         self.enrol_status = "Get ready"
-        self._enrol_crops = []
+        self._enrol_crops, self._enrol_room = [], []
         self._begin_enrol_step(0)
         self.reset_tracking()
 
@@ -425,7 +460,7 @@ class Demo:
         self._enrol_step = index
         self._next_crop_at = self._clock() + ENROL_STEPS[index].settle
 
-    def _enrol(self, result: FrameResult) -> None:
+    def _enrol(self, result: FrameResult, grey: np.ndarray) -> None:
         """Keep the crop of this frame if it is time for one; finish after the last crop."""
         name, now = self.enrolling, self._clock()
         new_step = self.enrol_count % ENROL_PER_STEP == 0  # no crop for this instruction yet
@@ -436,6 +471,7 @@ class Demo:
         elif now >= self._next_crop_at:
             self.enrol_status = "Capturing"
             self._enrol_crops.append(result.crop)
+            self._enrol_room.append(self.room_of(grey, result.box))
             self._next_crop_at = now + ENROL_INTERVAL_S
             if self.enrol_count % ENROL_PER_STEP == 0 and self.enrol_count < ENROL_CROPS:
                 self._begin_enrol_step(self._enrol_step + 1)
@@ -444,12 +480,12 @@ class Demo:
         result.label = f"enrolling {name} {self.enrol_count}/{ENROL_CROPS}"
         if self.enrol_count == ENROL_CROPS:
             self.enrolling = None
-            self.add_person(name, np.stack(self._enrol_crops))
+            self.add_person(name, np.stack(self._enrol_crops), self._enrol_room)
             self.rebuild()
 
     def reset(self) -> None:
         """Forget every enrolled person and the tracking."""
-        self.enrolled = {}
+        self.enrolled, self.room = {}, {}
         self.enrolling = None
         self.rebuild()
 
@@ -478,7 +514,7 @@ class Demo:
         result = self._locate(frame, grey)
         result.enrolling = self.enrolling
         if self.enrolling:
-            self._enrol(result)
+            self._enrol(result, grey)
             return result
         if result.crop is None:
             return result
@@ -658,7 +694,7 @@ def draw_panel(result: FrameResult, demo: Demo, height: int) -> np.ndarray:
         lines += [("nearest: -", _WHITE), ("distance -", _WHITE),
                   ("dist. from face space -", _WHITE)]
     eps = "-" if np.isnan(result.eps_map) else f"{result.eps_map:.2f}"
-    lines.append((f"face-map eps {eps}   ({demo.detector_name})", _WHITE))
+    lines.append((f"face-map score {eps}   ({demo.detector_name})", _WHITE))
     people = ", ".join(f"{n} ({len(c)})" for n, c in demo.enrolled.items()) or "nobody"
     lines.append((f"enrolled: {people}", _WHITE))
     lines.append(("", _WHITE))
@@ -792,9 +828,12 @@ def enrol_from_photos(demo: Demo) -> None:
     roles = read_roles(config.TEAM_DIR)
     for name in roles["enrolled"]:
         folder = config.TEAM_DIR / name
-        crops = load_person_photos(folder, demo.yunet)[0] if folder.is_dir() else np.empty(0)
+        crops, paths = (load_person_photos(folder, demo.yunet) if folder.is_dir()
+                        else (np.empty(0), []))
         if len(crops):
-            demo.add_person(name, crops)
+            frames = [read_image(path) for path in paths]
+            demo.add_person(name, crops, [demo.room_of(f, demo.yunet.detect(f)[0].box)
+                                          for f in frames])
         else:
             print(f"no photos with a face for {name} in {folder}", flush=True)
     demo.rebuild()

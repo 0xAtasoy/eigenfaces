@@ -96,3 +96,12 @@ def test_guide_box_mode_never_asks_to_change_the_distance():
     kept = session.enrol()
     assert sum(kept.values()) == 40
     assert not any("CLOSER" in text or "FURTHER" in text for text in kept)
+
+
+def test_enrolment_teaches_our_detector_the_room():
+    session = Session()
+    assert session.demo.face_map.room is None
+    session.enrol()
+    assert session.demo.face_map.room is not None and np.isfinite(session.demo.face_map.threshold)
+    session.demo.reset()
+    assert session.demo.face_map.room is None
