@@ -8,8 +8,13 @@ import numpy as np
 import pytest
 
 from eigenfaces import config
-from eigenfaces.demo import frame_line
-from eigenfaces.recognition import EigenfaceRecognizer, Prediction, gaussian_window
+from eigenfaces.demo import build_face_map_detector, build_recognizer, frame_line
+from eigenfaces.recognition import (
+    NOT_A_FACE,
+    EigenfaceRecognizer,
+    Prediction,
+    gaussian_window,
+)
 
 
 def test_gaussian_window_is_centred_symmetric_and_scales():
@@ -23,16 +28,61 @@ def test_gaussian_window_is_centred_symmetric_and_scales():
     assert np.allclose(np.diff(np.log(half[:, 22]), 2), -1 / 20**2)
 
 
-def test_window_equals_multiplying_the_images_first():
+def test_window_raw_multiplication_and_weighted_standardization():
     rng = np.random.default_rng(0)
     X, y = rng.random((30, 112, 92)), np.repeat(np.arange(6), 5)
     w = gaussian_window()
-    with_window = EigenfaceRecognizer(10, window=w).fit(X, y)
-    by_hand = EigenfaceRecognizer(10).fit(X * w, y)
+    # Without standardisation, window=w equals multiplying images by w first
+    with_window = EigenfaceRecognizer(10, standardize=False, window=w).fit(X, y)
+    by_hand = EigenfaceRecognizer(10, standardize=False).fit(X * w, y)
     queries = rng.random((5, 112, 92))
     assert np.allclose(with_window.match(queries)[1], by_hand.match(queries * w)[1])
+    # With standardisation, weighted standardisation is invariant to global brightness/contrast
+    std_win = EigenfaceRecognizer(10, standardize=True, window=w).fit(X, y)
+    assert np.allclose(std_win.prepare(queries), std_win.prepare(0.5 * queries + 0.3))
     with pytest.raises(ValueError):
-        with_window.prepare(rng.random((2, 28, 23)))
+        std_win.prepare(rng.random((2, 28, 23)))
+
+
+def test_white_walls_are_rejected_as_not_a_face():
+    rng = np.random.default_rng(1)
+    # Build face-like smooth patterns so face space has low-frequency structure
+    yy, xx = np.mgrid[0:112, 0:92]
+    base = np.exp(-0.5 * (((yy - 56) / 30) ** 2 + ((xx - 46) / 24) ** 2))
+    X = np.clip(base[None] + 0.15 * rng.normal(size=(30, 112, 92)), 0.0, 1.0)
+    rec = build_recognizer({"a": X[:15], "b": X[15:]}, X, n_components=10, window=True)
+    assert rec is not None
+    flat_wall = np.full((112, 92), 0.85)
+    noisy_wall = np.clip(0.85 + rng.normal(0.0, 0.01, (112, 92)), 0.0, 1.0)
+    preds = rec.predict(np.stack([flat_wall, noisy_wall]))
+    assert all(p.label == NOT_A_FACE for p in preds)
+
+
+def test_single_person_still_enrolment_does_not_collapse_thresholds():
+    rng = np.random.default_rng(2)
+    bg = rng.random((80, 112, 92))
+    still_face = rng.random((112, 92))
+    # 30 near-identical frames of one person sitting still
+    enrol = np.clip(still_face[None] + rng.normal(0.0, 0.002, (30, 112, 92)), 0.0, 1.0)
+    rec = build_recognizer({"solo": enrol}, bg, n_components=20, window=True)
+    assert rec is not None
+    bg_dffs = rec.model.distance_from_face_space(rec.prepare(bg))
+    assert rec.theta_face >= float(np.percentile(bg_dffs, 99))
+    assert rec.theta_class > 0.1
+
+
+def test_face_map_detector_rejects_empty_white_wall():
+    rng = np.random.default_rng(3)
+    yy, xx = np.mgrid[0:112, 0:92]
+    face_like = np.exp(-0.5 * (((yy - 56) / 25) ** 2 + ((xx - 46) / 20) ** 2))
+    bg = np.clip(face_like[None] + 0.12 * rng.normal(size=(40, 112, 92)), 0.0, 1.0)
+    detector = build_face_map_detector(bg)
+    assert np.isfinite(detector.threshold)
+    wall = np.full((360, 640), 0.85)
+    grad = np.clip(0.55 + 0.30 * (np.arange(640)[None, :] / 640.0), 0.0, 1.0)
+    grad = np.broadcast_to(grad, (360, 640)).copy()
+    assert detector.detect(wall) is None
+    assert detector.detect(grad) is None
 
 
 @pytest.mark.skipif(not (config.ATT_DIR / "s1" / "1.pgm").exists(), reason="AT&T data missing")

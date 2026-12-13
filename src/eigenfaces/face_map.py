@@ -28,6 +28,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.signal import fftconvolve
 
+from eigenfaces import config
 from eigenfaces.align import standardize, to_grey
 from eigenfaces.eigenfaces import EigenfaceModel
 
@@ -279,36 +280,77 @@ def best_location(face_map: np.ndarray) -> tuple[int, int]:
     return int(row), int(col)
 
 
+_DEFAULT_HEIGHT_RATIOS: tuple[float, ...] = tuple(
+    float(r) for r in np.geomspace(0.24, 0.90, 10)
+)
+
+
 class FaceMapDetector:
     """Multi-scale face detector: the window-normalised face map at several face sizes.
 
     For every expected face height the frame is resized so that a face of that height fits the
-    face-space window; the smallest distance from face space over all positions and sizes wins.
+    face-space window; the smallest face-space score over all positions and sizes wins.
+
+    In its basic form the score is the normalised distance from face space ``ε`` (DFFS). To
+    reject smooth indoor walls and sharp furniture edges that happen to lie close to the low-
+    frequency subspace, three optional NumPy-only refinements can be enabled (all computed in
+    the same FFT pass):
+
+    - **DIFS + DFFS** (Moghaddam & Pentland, 1997): add the Mahalanobis distance *in* face
+      space, ``difs_weight * ρ * Σ ω_i² / λ_i``, so windows with non-face weights inside the
+      subspace are penalised.
+    - **Mean-face correlation** (``min_mean_corr``): require positive cosine similarity with
+      the standardised mean face ``Ψ̃``.
+    - **Inner-face crop region** (``crop_region``): slide a tighter face-only window (eyes,
+      nose, mouth, without hair or room background) and map the winning box back to the full
+      ``crop_shape`` layout.
 
     Parameters
     ----------
     model : EigenfaceModel
         Face space trained on standardised faces of the window size.
     window : tuple of int
-        ``(h, w)`` size of the face-space images, e.g. ``(28, 23)``.
-    face_heights : sequence of float
-        Face heights in frame pixels to search.
+        ``(h, w)`` size of the face-space images, e.g. ``(24, 22)`` or ``(28, 23)``.
+    face_heights : sequence of float, optional
+        Full-crop face heights in frame pixels to search. When ``None`` (default), heights are
+        chosen proportionally to the frame height via ``height_ratios``, so the detector adapts
+        to any camera or video resolution.
     threshold : float
-        :meth:`detect` returns ``None`` if the best ``ε`` is larger.
+        :meth:`detect` returns ``None`` if the best score is larger.
     min_std : float
         Windows with a smaller standard deviation (flat, e.g. a white wall) are skipped.
     min_prior_share : float
         With a prior map, windows whose central region has a smaller mean prior are skipped.
+    height_ratios : sequence of float
+        Full-crop heights as fractions of the frame height, used when ``face_heights`` is None.
+    difs_weight : float
+        Weight of the Mahalanobis distance in face space (0 keeps pure DFFS).
+    rho : float, optional
+        Average residual variance per orthogonal dimension outside the subspace (used when
+        ``difs_weight > 0``; defaults to half of the smallest kept eigenvalue).
+    min_mean_corr : float
+        Windows with cosine similarity to ``Ψ̃`` below this value are skipped (``-1`` disables).
+    crop_region : tuple of int, optional
+        ``(y0, y1, x0, x1)`` slice inside ``crop_shape`` that ``model`` was trained on. When
+        set, detected inner windows are expanded back to full ``crop_shape`` boxes.
+    crop_shape : tuple of int
+        ``(height, width)`` of the full face crop layout (default ``config.CROP_SHAPE``).
     """
 
     def __init__(
         self,
         model: EigenfaceModel,
         window: tuple[int, int],
-        face_heights: Sequence[float] = (150, 180, 215, 255, 300, 355, 420, 480),
+        face_heights: Sequence[float] | None = None,
         threshold: float = np.inf,
         min_std: float = 0.03,
         min_prior_share: float = 0.25,
+        height_ratios: Sequence[float] = _DEFAULT_HEIGHT_RATIOS,
+        difs_weight: float = 0.0,
+        rho: float | None = None,
+        min_mean_corr: float = -1.0,
+        crop_region: tuple[int, int, int, int] | None = None,
+        crop_shape: tuple[int, int] = config.CROP_SHAPE,
     ) -> None:
         h, w = (int(v) for v in window)
         if model.mean.shape != (h * w,):
@@ -316,10 +358,54 @@ class FaceMapDetector:
         _check_standardised(model)
         self.model = model
         self.window = (h, w)
-        self.face_heights = tuple(float(fh) for fh in face_heights)
+        self.face_heights = (
+            None if face_heights is None else tuple(float(fh) for fh in face_heights)
+        )
+        self.height_ratios = tuple(float(r) for r in height_ratios)
         self.threshold = float(threshold)
         self.min_std = float(min_std)
         self.min_prior_share = float(min_prior_share)
+        self.difs_weight = float(difs_weight)
+        if rho is None:
+            fallback = float(model.eigenvalues[-1]) * 0.5 if len(model.eigenvalues) else 1.0
+            self.rho = fallback
+        else:
+            self.rho = float(rho)
+        self.min_mean_corr = float(min_mean_corr)
+        self.crop_shape = (int(crop_shape[0]), int(crop_shape[1]))
+        if crop_region is None:
+            self.crop_region = (0, self.crop_shape[0], 0, self.crop_shape[1])
+        else:
+            y0, y1, x0, x1 = (int(v) for v in crop_region)
+            if not (0 <= y0 < y1 <= self.crop_shape[0] and 0 <= x0 < x1 <= self.crop_shape[1]):
+                raise ValueError(f"crop_region {crop_region} outside crop_shape {self.crop_shape}")
+            self.crop_region = (y0, y1, x0, x1)
+        # Unit-norm zero-mean horizontal ramp for side-lighting-invariant mean-face correlation
+        ramp = np.tile(np.linspace(-1.0, 1.0, w), (h, 1)) if w > 1 else np.zeros((h, w))
+        ramp = ramp - ramp.mean()
+        ramp_norm = float(np.linalg.norm(ramp))
+        self._gx: np.ndarray = (ramp / ramp_norm).ravel() if ramp_norm > 0 else np.zeros(h * w)
+        self._psi_gx: float = float(model.mean @ self._gx)
+        self._psi_norm: float = float(np.linalg.norm(model.mean))
+        self._psi_dot_u: np.ndarray = model.mean @ model.components
+        self._psi2: float = float(model.mean @ model.mean)
+        self._kernels: np.ndarray = np.concatenate(
+            [model.mean[None], model.components.T, self._gx[None]]
+        ).reshape(-1, h, w)
+
+    def score_rows(self, rows: np.ndarray) -> np.ndarray:
+        """Return the detector score for standardised ``(n, h * w)`` face rows.
+
+        Uses the exact same formula as :meth:`scan` (``sqrt(dffs² + difs_weight * ρ * difs²)``),
+        so thresholds can be calibrated directly on the training faces.
+        """
+        rows = np.atleast_2d(np.asarray(rows, dtype=np.float64))
+        dffs2 = self.model.distance_from_face_space(rows) ** 2
+        if self.difs_weight <= 0.0 or self.model.n_components == 0:
+            return np.sqrt(np.maximum(dffs2, 0.0))
+        weights = self.model.project(rows)
+        difs2 = np.sum((weights**2) / self.model.eigenvalues, axis=1)
+        return np.sqrt(np.maximum(dffs2 + self.difs_weight * self.rho * difs2, 0.0))
 
     def scan(
         self,
@@ -335,34 +421,33 @@ class FaceMapDetector:
             ``(H, W)`` frame (grey or BGR; ``uint8`` or float in [0, 1]).
         prior : np.ndarray, optional
             ``(H, W)`` map with values in [0, 1] (e.g. where the picture moves). Windows whose
-            central region (rows ``h/4 … 3h/4``, columns ``w/5 … 4w/5``) has a mean prior below
-            ``min_prior_share`` are skipped; if that leaves no window, the frame is searched
-            again without the prior.
+            central region has a mean prior below ``min_prior_share`` are skipped; if that
+            leaves no window, the frame is searched again without the prior.
         near : tuple of float, optional
             ``(x, y, w, h)`` of the previous face (tracking): only face heights within
-            ``0.75 … 1.34`` times its height, and windows whose centre lies within half a box of
-            its centre, are searched.
+            ``0.75 … 1.34`` times its height, and windows whose full-box centre lies within
+            half a box of its centre, are searched.
 
         Returns
         -------
         box : tuple of float or None
-            ``(x, y, w, h)`` of the best window in frame pixels, ``None`` if no window was
-            searched.
+            ``(x, y, w, h)`` of the best full-crop window in frame pixels, ``None`` if no
+            window was searched.
         eps : float
-            Its distance from face space ``ε`` (``inf`` without a box).
+            Its face-space score (``inf`` without a box).
         """
         frame = to_grey(grey)
         if prior is not None:
             prior = np.ascontiguousarray(prior, dtype=np.float64)
             if prior.shape != frame.shape:
                 raise ValueError(f"prior has shape {prior.shape}, frame {frame.shape}")
-            box, eps2 = self._search(frame, prior, near)
+            box, score2 = self._search(frame, prior, near)
             if box is not None:
-                return box, float(np.sqrt(eps2))
-        box, eps2 = self._search(frame, None, near)
+                return box, float(np.sqrt(score2))
+        box, score2 = self._search(frame, None, near)
         if box is None:
             return None, np.inf
-        return box, float(np.sqrt(eps2))
+        return box, float(np.sqrt(score2))
 
     def detect(
         self,
@@ -370,7 +455,11 @@ class FaceMapDetector:
         prior: np.ndarray | None = None,
         near: Box | None = None,
     ) -> tuple[Box, float] | None:
-        """Like :meth:`scan`, but ``None`` if there is no box or ``ε > threshold``.
+        """Like :meth:`scan`, but ``None`` if there is no box or ``score > threshold``.
+
+        When ``prior`` is given and the motion-restricted search does not find a window below
+        ``threshold`` (for example, a hand moved while the face stayed still), the full search
+        without ``prior`` is also tried before returning ``None``.
 
         Parameters
         ----------
@@ -384,45 +473,119 @@ class FaceMapDetector:
         Returns
         -------
         tuple or None
-            ``((x, y, w, h), ε)`` of the face, or ``None``.
+            ``((x, y, w, h), score)`` of the face, or ``None``.
         """
-        box, eps = self.scan(grey, prior, near)
-        if box is None or eps > self.threshold:
+        frame = to_grey(grey)
+        if prior is not None:
+            prior = np.ascontiguousarray(prior, dtype=np.float64)
+            if prior.shape != frame.shape:
+                raise ValueError(f"prior has shape {prior.shape}, frame {frame.shape}")
+            box, score2 = self._search(frame, prior, near)
+            if box is not None:
+                eps = float(np.sqrt(score2))
+                if eps <= self.threshold:
+                    return box, eps
+        box, score2 = self._search(frame, None, near)
+        if box is None:
+            return None
+        eps = float(np.sqrt(score2))
+        if eps > self.threshold:
             return None
         return box, eps
+
+    def _heights_for(self, frame_height: int) -> tuple[float, ...]:
+        """Full-crop face heights in frame pixels to search for a frame of ``frame_height``."""
+        if self.face_heights is not None:
+            return self.face_heights
+        return tuple(frame_height * r for r in self.height_ratios)
+
+    def _score_map(self, small: np.ndarray) -> np.ndarray:
+        """Compute the squared score map for one resized frame."""
+        if self.difs_weight <= 0.0 and self.min_mean_corr <= -1.0:
+            return face_map_normalized(small, self.model, self.window, self.min_std)
+        h, w = self.window
+        n = h * w
+        mean = box_sum(small, self.window) / n
+        var = box_sum(small**2, self.window) / n - mean**2
+        std = np.sqrt(np.maximum(var, 0.0))
+        flat = std < self.min_std
+        s = np.where(flat, 1.0, std)
+        corr = correlate_valid(small, self._kernels)
+        i_psi, i_u, i_gx = corr[0], corr[1:-1], corr[-1]
+        weights = i_u / s - self._psi_dot_u[:, None, None]
+        score2 = n - 2 * i_psi / s + self._psi2 - np.sum(weights**2, axis=0)
+        score2 = np.maximum(score2, 0.0)
+        if self.difs_weight > 0.0 and self.model.n_components > 0:
+            inv_lam = (self.difs_weight * self.rho) / self.model.eigenvalues
+            score2 = score2 + np.sum((weights**2) * inv_lam[:, None, None], axis=0)
+        if self.min_mean_corr > -1.0 and self._psi_norm > 0.0:
+            # Project out the horizontal ramp g_x so harsh side lighting does not reject real
+            # faces, while rejecting smooth wall gradients whose energy is mostly a linear ramp.
+            rem2 = np.maximum(n - (i_gx / s) ** 2, 0.0)
+            rem_share = np.sqrt(rem2 / n)
+            rem_norm = np.sqrt(np.maximum(rem2, 1e-12))
+            mean_corr = ((i_psi - self._psi_gx * i_gx) / s) / (rem_norm * self._psi_norm)
+            flat = (
+                flat
+                | (std * rem_share < self.min_std)
+                | (rem_share < 0.45)
+                | (mean_corr < self.min_mean_corr)
+            )
+        score2[flat] = np.inf
+        return score2
+
+    def _to_full_box(self, bx: float, by: float, bw: float, bh: float) -> Box:
+        """Expand an inner-region box ``(bx, by, bw, bh)`` to the full ``crop_shape`` layout."""
+        y0, y1, x0, x1 = self.crop_region
+        sub_h, sub_w = y1 - y0, x1 - x0
+        full_h_c, full_w_c = self.crop_shape
+        full_w = bw * (full_w_c / sub_w)
+        full_h = bh * (full_h_c / sub_h)
+        full_x = bx - (x0 / sub_w) * bw
+        full_y = by - (y0 / sub_h) * bh
+        return (full_x, full_y, full_w, full_h)
 
     def _search(
         self, frame: np.ndarray, prior: np.ndarray | None, near: Box | None
     ) -> tuple[Box | None, float]:
-        """Return the best box and its ``ε²`` (``(None, inf)`` if every window was skipped)."""
+        """Return the best full box and its squared score (``(None, inf)`` if none valid)."""
         h, w = self.window
         height, width = frame.shape
-        heights = self.face_heights
+        y0, y1, x0, x1 = self.crop_region
+        sub_h, sub_w = y1 - y0, x1 - x0
+        full_h_c, full_w_c = self.crop_shape
+        height_share = sub_h / full_h_c
+        # Position of the full-crop centre inside the inner window (in inner-window pixels)
+        cx_offset = w * (0.5 * full_w_c - x0) / sub_w
+        cy_offset = h * (0.5 * full_h_c - y0) / sub_h
+
+        heights = self._heights_for(height)
         if near is not None:
             heights = tuple(fh for fh in heights if 0.75 * near[3] <= fh <= 1.34 * near[3])
         best_box: Box | None = None
-        best_eps2 = np.inf
+        best_score2 = np.inf
         for face_height in heights:
-            scale = h / face_height
+            inner_height = face_height * height_share
+            scale = h / inner_height
             size = (round(width * scale), round(height * scale))  # (W', H') for cv2
             if size[0] < w or size[1] < h:
                 continue
             small = _resize(frame, size)
             sx, sy = size[0] / width, size[1] / height  # exact per-axis factors
-            eps2 = face_map_normalized(small, self.model, self.window, self.min_std)
+            score2 = self._score_map(small)
             if prior is not None:
-                eps2[self._central_prior(_resize(prior, size)) < self.min_prior_share] = np.inf
+                score2[self._central_prior(_resize(prior, size)) < self.min_prior_share] = np.inf
             if near is not None:
-                ys, xs = np.indices(eps2.shape)
+                ys, xs = np.indices(score2.shape)
                 nx, ny, nw, nh = near
-                off_x = np.abs((xs + w / 2) / sx - (nx + nw / 2)) > nw / 2
-                off_y = np.abs((ys + h / 2) / sy - (ny + nh / 2)) > nh / 2
-                eps2[off_x | off_y] = np.inf
-            row, col = best_location(eps2)
-            if eps2[row, col] < best_eps2:
-                best_eps2 = float(eps2[row, col])
-                best_box = (col / sx, row / sy, w / sx, h / sy)
-        return best_box, best_eps2
+                off_x = np.abs((xs + cx_offset) / sx - (nx + nw / 2)) > nw / 2
+                off_y = np.abs((ys + cy_offset) / sy - (ny + nh / 2)) > nh / 2
+                score2[off_x | off_y] = np.inf
+            row, col = best_location(score2)
+            if score2[row, col] < best_score2:
+                best_score2 = float(score2[row, col])
+                best_box = self._to_full_box(col / sx, row / sy, w / sx, h / sy)
+        return best_box, best_score2
 
     def _central_prior(self, prior: np.ndarray) -> np.ndarray:
         """Mean prior over the central region of every window, as a face-map-sized array."""

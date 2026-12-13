@@ -21,11 +21,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from eigenfaces import config
+from eigenfaces import config, hud
 from eigenfaces.align import align_face, outside_fraction
 from eigenfaces.camera import CameraError, FrameSource
 from eigenfaces.data import PHOTO_SUFFIXES, write_image
-from eigenfaces.yunet import YuNet
+from eigenfaces.yunet import Face, YuNet
 
 INSTRUCTIONS = (
     "Look straight into the camera",
@@ -41,15 +41,9 @@ INSTRUCTIONS = (
 )
 SETTLE_S = 1.5  # wait after a new instruction before the next photo (no motion blur)
 MAX_OUTSIDE = 0.05  # skip frames where more of the aligned crop lies outside the picture
-PREVIEW_SCALE = 1.5
+PREVIEW_SCALE = 1.25
 
 _TURKISH = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosucgiosu")
-_FONT = cv2.FONT_HERSHEY_SIMPLEX
-_YELLOW = (0, 255, 255)  # BGR
-_GREEN = (0, 200, 0)
-_RED = (0, 0, 255)
-_WHITE = (255, 255, 255)
-_BLACK = (0, 0, 0)
 
 
 def safe_name(name: str) -> str:
@@ -104,21 +98,90 @@ def next_index(folder: Path) -> int:
     return max(numbers, default=0) + 1
 
 
-def _text(image: np.ndarray, text: str, origin: tuple[int, int], color: tuple[int, ...],
-          scale: float = 0.65) -> None:
-    """Draw text with a dark outline so that it is readable on any background."""
-    cv2.putText(image, text, origin, _FONT, scale, _BLACK, 5, cv2.LINE_AA)
-    cv2.putText(image, text, origin, _FONT, scale, color, 2, cv2.LINE_AA)
+def draw_capture_view(
+    frame: np.ndarray,
+    face: Face | None,
+    crop: np.ndarray | None,
+    step: int,
+    saved_count: int,
+    target_count: int,
+    status: str,
+    status_color: tuple[int, int, int],
+) -> np.ndarray:
+    """Draw the modern HUD overlay for ``eigenfaces-capture``."""
+    view = frame.copy()
+    fh, fw = view.shape[:2]
 
+    # Face corner-bracket box and landmark dots
+    if face is not None:
+        hud.draw_corners(view, face.box, status_color, thickness=3)
+        for px, py in face.landmarks:
+            cv2.circle(view, (int(round(px)), int(round(py))), 3, status_color, -1, cv2.LINE_AA)
 
-def _paste_preview(view: np.ndarray, crop: np.ndarray) -> None:
-    """Show the aligned crop (what the method sees) in the top-right corner."""
-    preview = cv2.resize((crop * 255).round().astype(np.uint8), None, fx=PREVIEW_SCALE,
-                         fy=PREVIEW_SCALE, interpolation=cv2.INTER_LINEAR)
-    h, w = preview.shape
-    x, y = view.shape[1] - w - 10, 10
-    view[y:y + h, x:x + w] = cv2.cvtColor(preview, cv2.COLOR_GRAY2BGR)
-    cv2.rectangle(view, (x - 1, y - 1), (x + w, y + h), _WHITE, 1)
+    # Top translucent instruction banner with step pill and progress bar
+    top_h = 56
+    hud.blend_rect(view, 0, 0, fw, top_h, hud.BG, alpha=0.84)
+    cv2.line(view, (0, top_h), (fw, top_h), hud.BORDER, 1)
+    pw, _ = hud.draw_pill(
+        view,
+        f"STEP {step + 1}/{len(INSTRUCTIONS)}",
+        (12, 10),
+        fill=hud.CARD,
+        text_color=hud.AMBER,
+        border_color=hud.AMBER,
+        scale=0.44,
+        thickness=1,
+        pad_x=8,
+        pad_y=5,
+    )
+    counter = f"{saved_count}/{target_count}"
+    cw, _ = hud.text_size(counter, 0.56, 1, bold=True)
+    hud.draw_text(view, counter, (fw - cw - 14, 29), hud.TEXT, 0.56, 1, bold=True)
+    avail_w = fw - (22 + pw) - cw - 28
+    instr = INSTRUCTIONS[step]
+    instr_scale = 0.56
+    while instr_scale > 0.36 and hud.text_size(instr, instr_scale, 1, bold=True)[0] > avail_w:
+        instr_scale -= 0.04
+    hud.draw_text(view, instr, (22 + pw, 29), hud.WHITE, instr_scale, 1, bold=True)
+    hud.draw_progress(
+        view, 12, top_h - 12, fw - 24, 6, saved_count / max(target_count, 1), hud.GREEN
+    )
+
+    # Top-right framed aligned crop preview card
+    crop_w = int(round(config.CROP_SHAPE[1] * PREVIEW_SCALE))
+    crop_h = int(round(config.CROP_SHAPE[0] * PREVIEW_SCALE))
+    card_w, card_h = crop_w + 16, crop_h + 28
+    card_x, card_y = fw - card_w - 12, top_h + 10
+    if card_x > 0 and card_y + card_h < fh - 44:
+        hud.blend_rect(view, card_x, card_y, card_x + card_w, card_y + card_h, hud.CARD, 0.86)
+        cv2.rectangle(view, (card_x, card_y), (card_x + card_w, card_y + card_h), hud.BORDER, 1)
+        hud.draw_text(view, "ALIGNED CROP", (card_x + 8, card_y + 15), hud.MUTED, 0.38, 1)
+        hud.paste_grey_card(
+            view, crop, card_x + 8, card_y + 21, crop_w, crop_h, placeholder="no face"
+        )
+
+    # Bottom translucent status strip with status pill and key chips
+    bar_h = 40
+    bar_y = max(0, fh - bar_h)
+    hud.blend_rect(view, 0, bar_y, fw, fh, hud.BG, alpha=0.84)
+    cv2.line(view, (0, bar_y), (fw, bar_y), hud.BORDER, 1)
+    hud.draw_pill(
+        view,
+        status,
+        (12, bar_y + 8),
+        fill=hud.CARD,
+        text_color=hud.WHITE,
+        border_color=status_color,
+        dot_color=status_color,
+        scale=0.46,
+        thickness=1,
+        pad_x=8,
+        pad_y=5,
+    )
+    if fw >= 420:
+        nx = hud.draw_key_chip(view, "SPACE", "Pause", fw - 196, bar_y + 11)
+        hud.draw_key_chip(view, "Q", "Quit", nx, bar_y + 11)
+    return view
 
 
 def run(name: str, count: int = 40, interval: float = 0.6, source: FrameSource | None = None,
@@ -173,27 +236,20 @@ def run(name: str, count: int = 40, interval: float = 0.6, source: FrameSource |
                 saved.append(path)
                 index, last_shot = index + 1, now
 
-            view = frame.copy()
-            if face is not None:
-                x, y, w, h = (int(round(v)) for v in face.box)
-                cv2.rectangle(view, (x, y), (x + w, y + h), _GREEN if ready else _RED, 2)
-                for px, py in face.landmarks:
-                    cv2.circle(view, (int(round(px)), int(round(py))), 3, _GREEN, -1)
-                _paste_preview(view, align_face(frame, face.landmarks))
+            crop = align_face(frame, face.landmarks) if face is not None else None
             if paused:
-                status, color = "PAUSED - press SPACE to continue", _RED
+                status, color = "PAUSED", hud.RED
             elif face is None:
-                status, color = "No face - look into the camera", _RED
+                status, color = "NO FACE - LOOK AT CAMERA", hud.RED
             elif off_frame:
-                status, color = "Too close or at the edge - move to the centre", _RED
+                status, color = "MOVE TO CENTRE", hud.RED
             elif waiting:
-                status, color = f"Get ready ... {SETTLE_S - (now - step_start):.1f} s", _YELLOW
+                status, color = f"GET READY {SETTLE_S - (now - step_start):.1f}s", hud.AMBER
             else:
-                status, color = "Capturing", _GREEN
-            _text(view, INSTRUCTIONS[step], (10, 30), _YELLOW, 0.75)
-            _text(view, status, (10, view.shape[0] - 45), color)
-            _text(view, f"Photo {len(saved)}/{count}   SPACE pause   Q/ESC quit",
-                  (10, view.shape[0] - 15), _WHITE, 0.55)
+                status, color = "CAPTURING", hud.GREEN
+            view = draw_capture_view(
+                frame, face, crop, step, len(saved), count, status, color
+            )
             cv2.imshow(window, view)
 
             key = cv2.waitKey(1) & 0xFF

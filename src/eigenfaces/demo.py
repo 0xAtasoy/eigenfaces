@@ -4,15 +4,17 @@ Recognises the people in front of the camera with Improved Eigenfaces and reject
 non-faces with the two thresholds of the paper. The pipeline for every frame:
 
 1. locate the face (YuNet or our face map) and cut out an aligned 112 x 92 grey crop;
-2. multiply the crop by the paper's Gaussian window, σ = (40, 30) pixels, centred on the face
+2. weighted-standardise the crop (zero window-weighted mean, unit weighted standard deviation)
+   and multiply by the paper's Gaussian window, σ = (40, 30) pixels, centred on the face
    ("eliminating the background"; ``--no-window`` switches it off);
-3. standardise the crop (zero mean, unit standard deviation) and project it into face space;
+3. project the prepared crop into face space;
 4. find the nearest enrolled image (cosine distance, 1-NN) and apply the thresholds:
 
 - ``θ_class`` (distance to the nearest enrolled image) is calibrated at a target false accept
   rate (``--far``) on strangers: the aligned AT&T faces and the enrolled people mistaken for
   each other (impostors);
-- ``θ_face`` (distance from face space) is 1.6 times the 99th percentile of the enrolled crops.
+- ``θ_face`` (distance from face space) is 1.45 times the larger 99th percentile over the
+  enrolled crops and the background AT&T faces.
 
 Faces are located by YuNet (a helper that only finds faces) or by our own face-map detector
 (distance from face space at every position, :mod:`eigenfaces.face_map`); key D switches.
@@ -26,7 +28,6 @@ live window, so that a live test can be evaluated afterwards.
 import argparse
 import sys
 import time
-import unicodedata
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,7 +37,7 @@ from typing import TextIO
 import cv2
 import numpy as np
 
-from eigenfaces import config
+from eigenfaces import config, hud
 from eigenfaces.align import align_face, crop_box, standardize, to_grey
 from eigenfaces.camera import CameraError, FrameSource
 from eigenfaces.data import load_att_aligned_cached, load_person_photos, read_roles, write_image
@@ -49,17 +50,27 @@ from eigenfaces.recognition import (
     Prediction,
     gaussian_window,
     pairwise_distances,
+    threshold_at_far,
 )
 from eigenfaces.yunet import YuNet
 
-DETECTOR_WINDOW = (28, 23)  # (h, w) of the face space of our detector: 112 x 92 / 4
-MIN_STD_FLOOR = 0.04  # a plain wall on our webcam: grey-level std 0.04-0.09, a face 0.17-0.21
-MIN_STD_SHARE = 0.55  # min_std = max(floor, share x median std of the enrolled crops)
-MIN_STD_NO_ENROLMENT = 0.08
-THETA_FACE_FACTOR = 1.6  # θ_face = factor x 99th percentile of the enrolled crops' ε
+DETECTOR_REGION = (32, 96, 16, 76)  # (y0, y1, x0, x1) inner face (eyes, nose, mouth) in 112 x 92
+DETECTOR_WINDOW = (24, 22)  # (h, w) of the inner-face detector space
+DETECTOR_COMPONENTS = 15  # eigenfaces of the inner-face detector
+DETECTOR_DIFS_WEIGHT = 2.0  # weight of the Mahalanobis distance in face space (DIFS)
+DETECTOR_MIN_CORR = 0.40  # minimum cosine similarity with the standardised mean face
+DETECTOR_THRESHOLD_PERCENTILE = 80.0  # training-score percentile for rejecting empty scenes
+MIN_STD_FLOOR = 0.04  # plain wall std floor
+MIN_STD_SHARE = 0.45  # min_std = max(floor, share x median inner-face std of enrolled crops)
+MIN_STD_NO_ENROLMENT = 0.06
+RECOG_MIN_STD_SHARE = 0.35  # recognizer rejects flatter crops as "Not a face"
+SINGLE_PERSON_MIN_THETA_SHARE = 0.20  # floor on theta_class / t_stranger with 1 enrolled person
+THETA_FACE_FACTOR = 1.45  # θ_face = factor x max 99th percentile ε of enrolled and AT&T faces
 GUIDE_HEIGHT = 0.62  # height of the guide box as a share of the frame height
 ENROL_CROPS = 30  # crops per live enrolment ...
-ENROL_EVERY = 2  # ... keeping every 2nd frame
+ENROL_EVERY = 4  # ... minimum frames between kept crops
+ENROL_MAX_WAIT = 10  # ... keep a crop anyway after this many frames if the head stays still
+ENROL_MIN_DIFF = 0.025  # ... RMS grey difference from the last kept crop to encourage pose spread
 LABEL_HISTORY = 7  # the shown label is the majority of the last 7 frames
 FULL_SEARCH_EVERY = 15  # frames between two full face-map searches while tracking
 SMOOTH_OLD = 0.6  # box = 0.6 old + 0.4 new
@@ -68,43 +79,36 @@ MOTION_SIZE = (160, 120)  # (width, height) of the frames compared for motion
 MOTION_LAG = 5  # compare with the frame 5 steps back
 MOTION_LEVEL = 0.06  # grey-level difference that counts as motion
 MOTION_DILATE = 15  # the motion mask is dilated by a 15 x 15 square
-PANEL_WIDTH = 420
+PANEL_WIDTH = 440
 TRACKBAR_MAX = 1000
 WINDOW = "eigenfaces-demo"
-TRACKBAR = "theta_class x1000"
-
-_FONT = cv2.FONT_HERSHEY_SIMPLEX
-_GREEN, _RED, _GREY = (0, 200, 0), (0, 0, 255), (160, 160, 160)  # BGR
-_YELLOW, _WHITE, _BLACK = (0, 255, 255), (255, 255, 255), (0, 0, 0)
-_TURKISH = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+TRACKBAR = "theta x1000"
 
 
 # -- building the models ----------------------------------------------------------------------
 
 
 def _small_crops(crops: np.ndarray) -> np.ndarray:
-    """Resize ``(n, 112, 92)`` crops to the detector window, as rows ``(n, 28 * 23)``."""
+    """Cut the inner face region of ``(n, 112, 92)`` crops and resize to ``DETECTOR_WINDOW``."""
+    y0, y1, x0, x1 = DETECTOR_REGION
     h, w = DETECTOR_WINDOW
-    small = [cv2.resize(np.asarray(c, dtype=np.float64), (w, h), interpolation=cv2.INTER_AREA)
-             for c in crops]
+    sub = np.asarray(crops, dtype=np.float64)[:, y0:y1, x0:x1]
+    small = [cv2.resize(c, (w, h), interpolation=cv2.INTER_AREA) for c in sub]
     return np.stack(small).reshape(len(small), -1)
 
 
 def build_face_map_detector(
     background: np.ndarray,
     enrolled: dict[str, np.ndarray] | None = None,
-    n_components: int = 20,
+    n_components: int = DETECTOR_COMPONENTS,
 ) -> FaceMapDetector:
     """Build our face-map detector from the AT&T crops and the enrolled crops.
 
-    The face space is made of the standardised crops resized to 28 x 23: the aligned AT&T faces
-    PLUS the enrolled faces. On our webcam, a face space of AT&T faces alone found a bright wall
-    closer to face space than a real webcam face; with the enrolled faces from the same camera
-    the face map finds the face.
-
-    Windows flatter than ``min_std`` are skipped, with ``min_std = max(0.04, 0.55 x the median
-    grey-level standard deviation of the enrolled 28 x 23 crops)`` (0.08 without enrolment):
-    on our webcam a plain wall has a standard deviation of 0.04-0.09, a face 0.17-0.21.
+    Uses the tight inner-face region (eyes, nose, mouth; ``DETECTOR_REGION``) resized to
+    24 x 22 so that room walls, door frames, hair and shoulders do not dominate the template.
+    Combines DFFS with the Mahalanobis distance in face space (DIFS) and a positive mean-face
+    correlation gate, searches face heights proportionally to the frame height, and calibrates
+    ``threshold`` from the training faces so that empty walls return ``None`` ("no face").
 
     Parameters
     ----------
@@ -118,7 +122,7 @@ def build_face_map_detector(
     Returns
     -------
     FaceMapDetector
-        Detector with the default face heights.
+        Detector with proportional face heights and a calibrated rejection threshold.
     """
     rows = [_small_crops(background)]
     enrolled_rows = [_small_crops(c) for c in (enrolled or {}).values() if len(c)]
@@ -129,8 +133,24 @@ def build_face_map_detector(
     else:
         min_std = MIN_STD_NO_ENROLMENT
     training = standardize(np.vstack(rows))
-    model = fit_eigenfaces(training, min(n_components, len(training) - 1))
-    return FaceMapDetector(model, DETECTOR_WINDOW, min_std=min_std)
+    full = fit_eigenfaces(training)
+    k = min(n_components, full.n_components)
+    model = full.truncate(k)
+    rem_dims = max(1, training.shape[1] - k)
+    rem_var = float(full.eigenvalues[k:].sum())
+    rho = rem_var / rem_dims if rem_var > 0 else float(model.eigenvalues[-1]) * 0.5
+    detector = FaceMapDetector(
+        model,
+        DETECTOR_WINDOW,
+        min_std=min_std,
+        difs_weight=DETECTOR_DIFS_WEIGHT,
+        rho=rho,
+        min_mean_corr=DETECTOR_MIN_CORR,
+        crop_region=DETECTOR_REGION,
+    )
+    train_scores = detector.score_rows(training)
+    detector.threshold = float(np.percentile(train_scores, DETECTOR_THRESHOLD_PERCENTILE))
+    return detector
 
 
 def build_recognizer(
@@ -142,14 +162,17 @@ def build_recognizer(
 ) -> EigenfaceRecognizer | None:
     """Fit Improved Eigenfaces to the enrolled people and calibrate both thresholds.
 
-    With ``window`` every crop (enrolled, background and query) is multiplied by the paper's
-    Gaussian window σ = (40, 30) before standardisation (:func:`gaussian_window`).
+    With ``window`` every crop (enrolled, background and query) is weighted-standardised and
+    multiplied by the paper's Gaussian window σ = (40, 30) (:func:`gaussian_window`).
 
     ``θ_class`` accepts at most a share ``far`` of the strangers: the background faces and the
     enrolled people mistaken for each other (impostors); it is pulled towards the genuine
     distances of the enrolled people if the strangers are far away (see
-    :meth:`EigenfaceRecognizer.calibrate`). ``θ_face`` is 1.6 times the 99th percentile of the
-    distance from face space of the enrolled crops.
+    :meth:`EigenfaceRecognizer.calibrate`), with a safety floor when only one person is
+    enrolled live so that nearly identical enrolment frames cannot collapse ``θ_class``.
+    ``θ_face`` is 1.45 times the larger 99th percentile of the distance from face space over
+    the enrolled crops and the background faces, preventing in-sample overfitting from
+    rejecting real faces as "Not a face".
 
     Parameters
     ----------
@@ -176,13 +199,25 @@ def build_recognizer(
     y = np.concatenate([[name] * len(crops) for name, crops in people.items()])
     mask = gaussian_window(X.shape[1:]) if window else None
     recognizer = EigenfaceRecognizer(n_components, "cosine", "1nn", standardize=True, window=mask)
+    recognizer.min_std = max(MIN_STD_FLOOR, RECOG_MIN_STD_SHARE * float(np.median(
+        recognizer.row_std(X)
+    )))
     recognizer.fit(X, y, background=background)
     strangers = recognizer.match(background)[1]
     impostors = recognizer.impostor_distances(X, y)
     genuine = recognizer.genuine_distances(X, y, gap=2)
     recognizer.calibrate([strangers, impostors], far, genuine=genuine)
-    dffs = recognizer.model.distance_from_face_space(recognizer.prepare(X))
-    recognizer.theta_face = THETA_FACE_FACTOR * float(np.percentile(dffs, 99))
+    if len(people) == 1:
+        t_stranger = threshold_at_far(strangers, far)
+        if np.isfinite(t_stranger):
+            recognizer.theta_class = max(
+                recognizer.theta_class, SINGLE_PERSON_MIN_THETA_SHARE * t_stranger
+            )
+    dffs_enrolled = recognizer.model.distance_from_face_space(recognizer.prepare(X))
+    dffs_background = recognizer.model.distance_from_face_space(recognizer.prepare(background))
+    recognizer.theta_face = THETA_FACE_FACTOR * float(
+        max(np.percentile(dffs_enrolled, 99), np.percentile(dffs_background, 99))
+    )
     print(f"face space rebuilt (Gaussian window {'on' if window else 'off'}): "
           f"theta_class = {recognizer.theta_class:.4f} (FAR {100 * far:g} %), "
           f"theta_face = {recognizer.theta_face:.2f}", flush=True)
@@ -344,6 +379,11 @@ class Demo:
         """Name of the active face locator."""
         return "face map (ours)" if self.use_face_map else "YuNet (helper)"
 
+    @property
+    def enrol_progress(self) -> tuple[int, int]:
+        """Return ``(collected, target)`` crops for the active live enrolment."""
+        return len(self._enrol_crops), ENROL_CROPS
+
     # -- enrolment and models ---------------------------------------------------------------
 
     def add_person(self, name: str, crops: np.ndarray) -> None:
@@ -405,8 +445,15 @@ class Demo:
 
         if self.enrolling:
             self._enrol_frames += 1
-            if self._enrol_frames % ENROL_EVERY == 0:
+            keep = False
+            if not self._enrol_crops:
+                keep = True
+            elif self._enrol_frames >= ENROL_EVERY:
+                rms = float(np.sqrt(np.mean((result.crop - self._enrol_crops[-1]) ** 2)))
+                keep = rms >= ENROL_MIN_DIFF or self._enrol_frames >= ENROL_MAX_WAIT
+            if keep:
                 self._enrol_crops.append(result.crop)
+                self._enrol_frames = 0
             result.label = f"enrolling {self.enrolling} {len(self._enrol_crops)}/{ENROL_CROPS}"
             if len(self._enrol_crops) >= ENROL_CROPS:
                 name, self.enrolling = self.enrolling, None
@@ -472,7 +519,7 @@ class Demo:
         return FrameResult(box=self._track, crop=crop_box(grey, self._track), eps_map=eps)
 
     def _reconstruct(self, crop: np.ndarray) -> np.ndarray | None:
-        """Rebuild the crop as the model sees it (after window and standardisation).
+        """Rebuild the crop as the model sees it (after weighted standardisation and window).
 
         The result is shown in the grey levels of the windowed crop.
         """
@@ -480,124 +527,350 @@ class Demo:
         if rec is None or rec.model is None:
             return None
         rebuilt = rec.model.reconstruct(rec.model.project(rec.prepare(crop[None])))[0]
-        seen = crop.ravel() if rec.window is None else crop.ravel() * rec.window
+        flat = crop.ravel()
         if rec.standardize:
-            rebuilt = rebuilt * seen.std() + seen.mean()
+            if rec.window is None:
+                rebuilt = rebuilt * flat.std() + flat.mean()
+            else:
+                weights = rec.window / rec.window.sum()
+                mean = float(flat @ weights)
+                std = float(np.sqrt(((flat - mean) ** 2) @ weights))
+                rebuilt = rebuilt * std + mean * rec.window
         return np.clip(rebuilt.reshape(crop.shape), 0.0, 1.0)
 
 
 # -- drawing ------------------------------------------------------------------------------------
 
 
-def _ascii(text: str) -> str:
-    """OpenCV draws ASCII only: Turkish letters become their base letter, others are dropped."""
-    text = unicodedata.normalize("NFKD", text.translate(_TURKISH))
-    return text.encode("ascii", "ignore").decode("ascii")
-
-
-def _text(image: np.ndarray, text: str, origin: tuple[int, int], color: tuple[int, ...],
-          scale: float = 0.6, thickness: int = 2) -> None:
-    """Draw text with a dark outline so that it is readable on any background."""
-    text = _ascii(text)
-    cv2.putText(image, text, origin, _FONT, scale, _BLACK, thickness + 3, cv2.LINE_AA)
-    cv2.putText(image, text, origin, _FONT, scale, color, thickness, cv2.LINE_AA)
-
-
 def _label_color(result: FrameResult, demo: Demo) -> tuple[int, int, int]:
-    """Green for a known person, red for Unknown, grey for Not a face, yellow while enrolling."""
+    """Emerald for known, coral red for Unknown, slate grey for Not a face, amber enrolling."""
     if demo.enrolling or result.guide:
-        return _YELLOW
+        return hud.AMBER
     if result.label == UNKNOWN:
-        return _RED
-    if result.label == NOT_A_FACE:
-        return _GREY
-    return _GREEN
+        return hud.RED
+    if result.label == NOT_A_FACE or result.box is None:
+        return hud.GREY
+    return hud.GREEN
 
 
 def draw_view(frame: np.ndarray, result: FrameResult, demo: Demo, fps: float) -> np.ndarray:
-    """Camera view with the face box, its label, the detector name and the frame rate."""
+    """Camera view with modern corner-bracket box, translucent label pill and bottom HUD strip."""
     view = frame.copy()
+    fh, fw = view.shape[:2]
     color = _label_color(result, demo)
+
     if result.box is not None:
-        x, y, w, h = (int(round(v)) for v in result.box)
-        cv2.rectangle(view, (x, y), (x + w, y + h), color, 2)
+        x, y, bw, bh = (int(round(v)) for v in result.box)
+        hud.draw_corners(view, result.box, color, thickness=3)
         if result.guide:
-            eye_y = y + int(round(h * config.TEMPLATE[0, 1] / config.CROP_SHAPE[0]))
-            cv2.line(view, (x, eye_y), (x + w, eye_y), _YELLOW, 1, cv2.LINE_AA)
+            eye_y = y + int(round(bh * config.TEMPLATE[0, 1] / config.CROP_SHAPE[0]))
+            hud.draw_dashed_line(view, x + 8, x + bw - 8, eye_y, hud.AMBER, dash=8, gap=6)
+            hud.draw_text(view, "EYES", (x + bw - 44, eye_y - 6), hud.AMBER, 0.42, 1, outline=True)
         if result.label:
-            _text(view, result.label, (x, max(25, y - 10)), color, 0.8)
+            tw, th = hud.text_size(result.label, 0.58, 1, bold=True)
+            pill_w = tw + 14 + 20
+            pill_h = th + 12
+            badge_y = y - pill_h - 6 if y - pill_h - 6 >= 10 else min(y + 8, fh - 50 - pill_h)
+            badge_x = max(10, min(x, fw - pill_w - 10))
+            hud.draw_pill(
+                view,
+                result.label,
+                (badge_x, badge_y),
+                fill=hud.BG,
+                text_color=hud.WHITE,
+                border_color=color,
+                dot_color=color,
+                scale=0.58,
+                thickness=1,
+                pad_x=10,
+                pad_y=6,
+                bold=True,
+            )
     else:
-        _text(view, "no face", (10, 30), _GREY, 0.8)
+        hud.draw_pill(
+            view,
+            "no face",
+            (12, 12),
+            fill=hud.BG,
+            text_color=hud.MUTED,
+            border_color=hud.BORDER,
+            dot_color=hud.GREY,
+            scale=0.55,
+            thickness=1,
+        )
+
+    # Bottom translucent HUD strip
+    bar_h = 40
+    bar_y = max(0, fh - bar_h)
+    hud.blend_rect(view, 0, bar_y, fw, fh, hud.BG, alpha=0.82)
+    cv2.line(view, (0, bar_y), (fw, bar_y), hud.BORDER, 1)
+
+    det_color = hud.AMBER if demo.use_face_map else hud.ACCENT
+    det_short = "Face Map" if demo.use_face_map else "YuNet"
+    pw, _ = hud.draw_pill(
+        view,
+        det_short,
+        (10, bar_y + 8),
+        fill=hud.CARD,
+        text_color=det_color,
+        border_color=det_color,
+        scale=0.46,
+        thickness=1,
+        pad_x=8,
+        pad_y=5,
+    )
+    fps_text = f"{fps:.1f} FPS"
+    fps_x = 18 + pw
+    hud.draw_text(view, fps_text, (fps_x, bar_y + 25), hud.MUTED, 0.46, 1)
+    fps_w, _ = hud.text_size(fps_text, 0.46, 1)
+    right_min_x = fps_x + fps_w + 16
+
     if demo.enrolling:
-        _text(view, "move your head slowly", (10, view.shape[0] - 20), _YELLOW, 0.7)
+        got, total = demo.enrol_progress
+        enrol_msg = f"Move head slowly ({got}/{total})"
+        mw, _ = hud.text_size(enrol_msg, 0.42, 1)
+        prog_w = min(max(140, mw), max(80, fw - right_min_x - 14))
+        prog_x = fw - prog_w - 14
+        hud.draw_progress(view, prog_x, bar_y + 24, prog_w, 8, got / max(total, 1), hud.AMBER)
+        hud.draw_text(
+            view,
+            enrol_msg,
+            (max(right_min_x, fw - mw - 14), bar_y + 18),
+            hud.AMBER,
+            0.42,
+            1,
+        )
     elif result.guide:
-        first = demo.people[0] if demo.people else "a name given with --people"
-        _text(view, "face in the box, eyes on the line, then press 1", (10, view.shape[0] - 45),
-              _YELLOW, 0.6)
-        _text(view, f"(key 1 enrols {first})", (10, view.shape[0] - 20), _YELLOW, 0.5)
-    _text(view, f"{demo.detector_name}   {fps:.1f} FPS", (10, view.shape[0] - 70), _WHITE, 0.6)
+        first = demo.people[0] if demo.people else "person 1"
+        hint = f"Eyes on line, press 1 ({first})"
+        tw, _ = hud.text_size(hint, 0.44, 1)
+        hud.draw_text(view, hint, (max(right_min_x, fw - tw - 14), bar_y + 25), hud.AMBER, 0.44, 1)
+    else:
+        hint = "D: detector   1-9: enrol   Q: quit"
+        tw, _ = hud.text_size(hint, 0.42, 1)
+        if fw - tw - 14 > right_min_x:
+            hud.draw_text(view, hint, (fw - tw - 14, bar_y + 25), hud.MUTED, 0.42, 1)
     return view
 
 
-def _paste(panel: np.ndarray, image: np.ndarray, x: int, y: int, scale: float) -> int:
-    """Paste a grey [0, 1] image into the panel; return its height."""
-    shown = cv2.resize((np.clip(image, 0, 1) * 255).round().astype(np.uint8), None, fx=scale,
-                       fy=scale, interpolation=cv2.INTER_LINEAR)
-    h, w = shown.shape
-    h, w = min(h, panel.shape[0] - y), min(w, panel.shape[1] - x)
-    if h > 0 and w > 0:
-        panel[y:y + h, x:x + w] = cv2.cvtColor(shown[:h, :w], cv2.COLOR_GRAY2BGR)
-    return h
+def _clip_text(text: str, max_chars: int) -> str:
+    """Truncate text with an ellipsis when it exceeds ``max_chars``."""
+    return text if len(text) <= max_chars else text[: max_chars - 3] + "..."
 
 
 def draw_panel(result: FrameResult, demo: Demo, height: int) -> np.ndarray:
-    """Side panel: crop, reconstruction, thresholds, distances, enrolled people, keys."""
-    panel = np.full((height, PANEL_WIDTH, 3), 30, dtype=np.uint8)
-    scale = 1.5
-    _text(panel, "input crop", (12, 22), _WHITE, 0.5, 1)
-    _text(panel, "rebuilt from face space", (212, 22), _WHITE, 0.5, 1)
-    top = 30
-    shown = 0
-    if result.crop is not None:
-        shown = _paste(panel, result.crop, 12, top, scale)
-    if result.reconstruction is not None:
-        shown = max(shown, _paste(panel, result.reconstruction, 212, top, scale))
-    y = top + max(shown, int(config.CROP_SHAPE[0] * scale)) + 26
+    """Modern dark-slate side dashboard: crops, live distance gauges, per-person bars and keys."""
+    height = max(height, 1)
+    panel = np.full((height, PANEL_WIDTH, 3), hud.BG, dtype=np.uint8)
+    cv2.line(panel, (0, 0), (0, height), hud.BORDER, 1)
+    compact = height < 450
+
+    # 1. Header bar
+    hud.draw_text(panel, "EIGENFACES LIVE", (14, 24), hud.TEXT, 0.56, 1, bold=True)
+    det_color = hud.AMBER if demo.use_face_map else hud.ACCENT
+    det_badge = "FACE MAP (OURS)" if demo.use_face_map else "YUNET (HELPER)"
+    bw, _ = hud.text_size(det_badge, 0.40, 1)
+    hud.draw_pill(
+        panel,
+        det_badge,
+        (PANEL_WIDTH - bw - 28, 7),
+        fill=hud.CARD,
+        text_color=det_color,
+        border_color=det_color,
+        scale=0.40,
+        thickness=1,
+        pad_x=8,
+        pad_y=5,
+    )
+    cv2.line(panel, (12, 35), (PANEL_WIDTH - 12, 35), hud.BORDER, 1)
+    if height < 240:
+        return panel
+
+    # 2. Card 1 — Input crop vs Face-space reconstruction
+    scale = 1.44 if height >= 660 else (1.28 if height >= 580 else (0.72 if compact else 1.04))
+    crop_w = int(round(config.CROP_SHAPE[1] * scale))
+    crop_h = int(round(config.CROP_SHAPE[0] * scale))
+    card1_top = 42
+    card1_bot = card1_top + crop_h + (28 if compact else 34)
+    hud.draw_card(panel, 12, card1_top, PANEL_WIDTH - 12, card1_bot)
+
+    left_x = 46 if compact else (26 if scale >= 1.4 else 36)
+    right_x = PANEL_WIDTH - left_x - crop_w
+    img_y = card1_top + (22 if compact else 25)
+    for caption, cx in (("INPUT CROP", left_x), ("REBUILT", right_x)):
+        tw, _ = hud.text_size(caption, 0.40, 1)
+        hud.draw_text(panel, caption, (cx + (crop_w - tw) // 2, card1_top + 16), hud.MUTED, 0.40, 1)
+    hud.paste_grey_card(panel, result.crop, left_x, img_y, crop_w, crop_h, placeholder="no face")
+    rebuilt_ph = "no model" if demo.recognizer is None else "-"
+    hud.paste_grey_card(
+        panel, result.reconstruction, right_x, img_y, crop_w, crop_h, placeholder=rebuilt_ph
+    )
+    arrow_y = img_y + crop_h // 2
+    gap_left = left_x + crop_w + 14
+    gap_right = right_x - 14
+    cv2.arrowedLine(
+        panel, (gap_left, arrow_y), (gap_right, arrow_y), hud.MUTED, 2, cv2.LINE_AA, tipLength=0.16
+    )
+    if gap_right - gap_left >= 70:
+        pw_txt, _ = hud.text_size("face space", 0.36, 1)
+        mid_x = (gap_left + gap_right - pw_txt) // 2
+        hud.draw_text(panel, "face space", (mid_x, arrow_y - 12), hud.MUTED, 0.36, 1)
+
+    # 3. Card 3 (anchored at bottom) — Enrolled roster & shortcut chips
+    footer_h = 74 if compact else 104
+    card3_top = height - footer_h - 8
+    card3_bot = height - 8
+    hud.draw_card(panel, 12, card3_top, PANEL_WIDTH - 12, card3_bot)
+    roster = ", ".join(f"{n} ({len(c)})" for n, c in demo.enrolled.items()) or "nobody yet"
+    hud.draw_text(panel, _clip_text(f"Enrolled: {roster}", 48), (22, card3_top + 19), hud.TEXT,
+                  0.43, 1)
+    cv2.line(panel, (22, card3_top + 26), (PANEL_WIDTH - 22, card3_top + 26), hud.BORDER, 1)
+    keys_hint = ", ".join(f"{i}:{n}" for i, n in enumerate(demo.people, start=1)) or "--people"
+    if compact:
+        nx = hud.draw_key_chip(panel, "1-9", "Enrol", 22, card3_top + 32)
+        nx = hud.draw_key_chip(panel, "D", "Detector", nx, card3_top + 32)
+        nx = hud.draw_key_chip(panel, "R", "Reset", nx, card3_top + 32)
+        hud.draw_key_chip(panel, "Q", "Quit", nx, card3_top + 32)
+        nx = hud.draw_key_chip(panel, "[ ]", "Theta_f", 22, card3_top + 53)
+        hud.draw_key_chip(panel, "P", "Screenshot", nx, card3_top + 53)
+    else:
+        hud.draw_key_chip(panel, "1-9", _clip_text(f"Enrol ({keys_hint})", 38), 22, card3_top + 34)
+        nx = hud.draw_key_chip(panel, "D", "Detector", 22, card3_top + 57)
+        nx = hud.draw_key_chip(panel, "R", "Reset", nx, card3_top + 57)
+        hud.draw_key_chip(panel, "[ ]", "Theta_f", nx, card3_top + 57)
+        nx = hud.draw_key_chip(panel, "P", "Screenshot", 22, card3_top + 80)
+        hud.draw_key_chip(panel, "Q", "Quit", nx, card3_top + 80)
+
+    # 4. Card 2 (middle) — Status, live distance & DFFS gauges, per-person bars
+    card2_top = card1_bot + 8
+    card2_bot = card3_top - 8
+    if card2_bot - card2_top < 40:
+        return panel
+    hud.draw_card(panel, 12, card2_top, PANEL_WIDTH - 12, card2_bot)
 
     rec, pred = demo.recognizer, result.prediction
-    lines: list[tuple[str, tuple[int, int, int]]] = []
-    if rec is None:
-        lines.append(("theta_class -   theta_face -   (nobody enrolled)", _WHITE))
+    status_color = _label_color(result, demo)
+    if demo.enrolling:
+        status_text = f"ENROLLING {demo.enrolling.upper()}"
+    elif result.box is None:
+        status_text = "NO FACE"
+    elif result.label:
+        status_text = result.label.upper()
     else:
-        lines.append((f"theta_class {rec.theta_class:.3f}   theta_face {rec.theta_face:.1f}",
-                      _WHITE))
-    if pred is not None and rec is not None:
-        near_class = pred.distance < rec.theta_class
-        near_face = pred.dffs < rec.theta_face
-        lines += [
-            (f"nearest: {pred.nearest}", _WHITE),
-            (f"distance {pred.distance:.3f} {'<' if near_class else '>='} theta_class",
-             _GREEN if near_class else _RED),
-            (f"dist. from face space {pred.dffs:.1f} {'<' if near_face else '>='} theta_face",
-             _GREEN if near_face else _GREY),
-        ]
+        status_text = "READY"
+    hud.draw_pill(
+        panel,
+        _clip_text(status_text, 22),
+        (22, card2_top + 8),
+        fill=hud.BG,
+        text_color=hud.WHITE,
+        border_color=status_color,
+        dot_color=status_color,
+        scale=0.44,
+        thickness=1,
+        pad_x=8,
+        pad_y=4,
+    )
+    if demo.enrolling:
+        got, total = demo.enrol_progress
+        map_info = f"{got}/{total} crops"
+    elif result.guide:
+        map_info = "guide box"
+    elif not np.isnan(result.eps_map):
+        map_info = f"map eps {result.eps_map:.2f}/{demo.face_map.threshold:.1f}"
+    elif pred is not None:
+        map_info = f"nearest: {pred.nearest}"
     else:
-        lines += [("nearest: -", _WHITE), ("distance -", _WHITE),
-                  ("dist. from face space -", _WHITE)]
-    eps = "-" if np.isnan(result.eps_map) else f"{result.eps_map:.2f}"
-    lines.append((f"face-map eps {eps}   ({demo.detector_name})", _WHITE))
-    people = ", ".join(f"{n} ({len(c)})" for n, c in demo.enrolled.items()) or "nobody"
-    lines.append((f"enrolled: {people}", _WHITE))
-    lines.append(("", _WHITE))
-    keys = ", ".join(f"{i} {n}" for i, n in enumerate(demo.people, start=1)) or "use --people"
-    lines += [(f"1-9 enrol: {keys}", _YELLOW),
-              ("D detector   R reset   [ ] theta_face x0.9 / x1.1", _YELLOW),
-              ("P screenshot   Q / ESC quit", _YELLOW)]
-    for text, color in lines:
-        if y > height - 6:
-            break
-        _text(panel, text, (12, y), color, 0.5, 1)
-        y += 22
+        map_info = "awaiting face"
+    mw, _ = hud.text_size(map_info, 0.42, 1)
+    hud.draw_text(panel, map_info, (PANEL_WIDTH - 22 - mw, card2_top + 22), hud.MUTED, 0.42, 1)
+
+    bar_x, bar_w = 22, PANEL_WIDTH - 44
+    y = card2_top + (38 if compact else 44)
+
+    if demo.enrolling:
+        got, total = demo.enrol_progress
+        hud.draw_text(panel, f"Collecting crops: {got} / {total}", (bar_x, y + 6), hud.AMBER,
+                      0.46, 1)
+        hud.draw_progress(panel, bar_x, y + 16, bar_w, 12, got / max(total, 1), hud.AMBER)
+        if y + 48 <= card2_bot:
+            hud.draw_text(panel, "Move head slowly: left, right, up, down", (bar_x, y + 46),
+                          hud.MUTED, 0.42, 1)
+    elif rec is None:
+        hud.draw_text(panel, "Nobody enrolled yet.", (bar_x, y + 10), hud.TEXT, 0.46, 1)
+        if y + 36 <= card2_bot:
+            hud.draw_text(panel, "Press 1-9 to enrol live, or start with", (bar_x, y + 32),
+                          hud.MUTED, 0.42, 1)
+        if y + 52 <= card2_bot:
+            hud.draw_text(panel, "--from-photos to load data/team.", (bar_x, y + 50),
+                          hud.MUTED, 0.42, 1)
+    else:
+        step_g = 28 if compact else 32
+        bar_h = 8 if compact else 10
+        # Gauge 1: Class distance (eps_k vs theta_class)
+        d_val = pred.distance if pred is not None else None
+        near_c = d_val is not None and d_val < rec.theta_class
+        c_color = hud.GREEN if near_c else (hud.RED if d_val is not None else hud.MUTED)
+        d_cur = f"{d_val:.3f}" if d_val is not None else "-"
+        d_str = f"{d_cur} / {rec.theta_class:.3f}"
+        hud.draw_text(panel, "Class dist (eps_k)", (bar_x, y + 4), hud.MUTED, 0.42, 1)
+        dw, _ = hud.text_size(d_str, 0.42, 1)
+        hud.draw_text(panel, d_str, (bar_x + bar_w - dw, y + 4), c_color, 0.42, 1)
+        d_limit = max(rec.theta_class * 2.2, 0.35, (d_val or 0.0) * 1.1)
+        hud.draw_gauge(panel, bar_x, y + 10, bar_w, bar_h, d_val, d_limit, rec.theta_class,
+                       c_color)
+        y += step_g
+
+        # Gauge 2: Distance from face space (DFFS vs theta_face)
+        if y + 20 <= card2_bot:
+            f_val = pred.dffs if pred is not None else None
+            near_f = f_val is not None and f_val < rec.theta_face
+            f_color = hud.GREEN if near_f else (hud.GREY if f_val is not None else hud.MUTED)
+            f_cur = "flat" if (f_val is not None and np.isposinf(f_val)) else (
+                f"{f_val:.1f}" if f_val is not None else "-"
+            )
+            f_str = f"{f_cur} / {rec.theta_face:.1f}"
+            hud.draw_text(panel, "Face space (DFFS)", (bar_x, y + 4), hud.MUTED, 0.42, 1)
+            fw_txt, _ = hud.text_size(f_str, 0.42, 1)
+            hud.draw_text(panel, f_str, (bar_x + bar_w - fw_txt, y + 4), f_color, 0.42, 1)
+            f_limit = max(rec.theta_face * 1.6, 60.0)
+            hud.draw_gauge(panel, bar_x, y + 10, bar_w, bar_h, f_val, f_limit, rec.theta_face,
+                           f_color)
+            y += step_g - 2
+
+        # Per-person live distance bars (fits cleanly inside remaining card height)
+        if result.per_person and y + 22 <= card2_bot:
+            cv2.line(panel, (bar_x, y), (bar_x + bar_w, y), hud.BORDER, 1)
+            y += 14
+            name_w, val_w = 88, 48
+            mini_x = bar_x + name_w
+            mini_w = bar_w - name_w - val_w - 6
+            for person, dist in sorted(result.per_person.items(), key=lambda kv: kv[1]):
+                if y + 8 > card2_bot:
+                    break
+                is_best = pred is not None and person == pred.nearest
+                p_color = hud.GREEN if dist < rec.theta_class else hud.MUTED
+                hud.draw_text(
+                    panel,
+                    _clip_text(person, 11),
+                    (bar_x, y + 2),
+                    hud.TEXT if is_best else hud.MUTED,
+                    0.42,
+                    1,
+                )
+                hud.draw_gauge(panel, mini_x, y - 6, mini_w, 8, dist, d_limit, rec.theta_class,
+                               p_color)
+                v_str = f"{dist:.3f}"
+                vw, _ = hud.text_size(v_str, 0.40, 1)
+                hud.draw_text(panel, v_str, (bar_x + bar_w - vw, y + 2), p_color, 0.40, 1)
+                y += 18
+
+        # Subtle model summary footer inside Card 2 when vertical room permits (e.g. 720p)
+        if card2_bot - y >= 26 and rec.model is not None:
+            win_lbl = "window on" if demo.use_window else "window off"
+            meta = f"M' = {rec.model.n_components} eigenfaces  |  {rec.metric}  |  {win_lbl}"
+            hud.draw_text(panel, meta, (bar_x, card2_bot - 10), hud.MUTED, 0.38, 1)
+
     return panel
 
 

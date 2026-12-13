@@ -162,9 +162,14 @@ class EigenfaceRecognizer:
         Threshold on the distance from face space.
     window : np.ndarray, optional
         Weights the size of one image (for example :func:`gaussian_window`), stored flattened
-        as ``window``. Every image is multiplied by it before standardisation, in
-        :meth:`prepare`; so face space, the references, the calibration and the distance from
-        face space all see the windowed images. Only for aligned crops.
+        as ``window``. In :meth:`prepare`, when ``standardize`` is True, each image is first
+        centred and scaled with its window-weighted mean and standard deviation before being
+        multiplied by ``window`` — removing global brightness first so that a uniform bright
+        wall is not turned into a Gaussian oval. When ``standardize`` is False, each image is
+        simply multiplied by ``window``. Only for aligned crops.
+    min_std : float
+        When ``standardize`` is True, images with a smaller (window-weighted) standard
+        deviation count as flat in :meth:`predict` and receive ``dffs = inf`` (not a face).
     """
 
     def __init__(
@@ -176,6 +181,7 @@ class EigenfaceRecognizer:
         theta_class: float = np.inf,
         theta_face: float = np.inf,
         window: np.ndarray | None = None,
+        min_std: float = 1e-8,
     ) -> None:
         if rule not in RULES:
             raise ValueError(f"unknown rule {rule!r}; use one of {RULES}")
@@ -187,6 +193,7 @@ class EigenfaceRecognizer:
         self.standardize = standardize
         self.theta_class = theta_class
         self.theta_face = theta_face
+        self.min_std = float(min_std)
         self.window = None if window is None else np.asarray(window, dtype=np.float64).ravel()
         self.model: EigenfaceModel | None = None
         self.references: np.ndarray | None = None
@@ -194,8 +201,35 @@ class EigenfaceRecognizer:
 
     # -- preparation and face space ---------------------------------------------------------
 
+    def _as_rows(self, X: np.ndarray) -> np.ndarray:
+        """Convert images to ``(n, D)`` float64 rows and validate the window size."""
+        X = np.asarray(X, dtype=np.float64)
+        if X.ndim == 3:
+            X = X.reshape(len(X), -1)
+        X = np.atleast_2d(X)
+        if self.window is not None and X.shape[1] != self.window.size:
+            raise ValueError(
+                f"images have {X.shape[1]} pixels, the window {self.window.size}"
+            )
+        return X
+
+    def row_std(self, X: np.ndarray) -> np.ndarray:
+        """Return the standard deviation of each image (window-weighted if ``window`` is set)."""
+        rows = self._as_rows(X)
+        if self.window is None:
+            return rows.std(axis=1)
+        weights = self.window / self.window.sum()
+        mean = rows @ weights
+        return np.sqrt(((rows - mean[:, None]) ** 2) @ weights)
+
     def prepare(self, X: np.ndarray) -> np.ndarray:
-        """Images as rows ``(n, D)``: multiplied by ``window`` (if set), then standardised.
+        """Images as rows ``(n, D)``: weighted-standardised and windowed (if configured).
+
+        When both ``window`` and ``standardize`` are enabled, the mean and standard deviation
+        are computed with the window weights and subtracted *before* multiplying by ``window``:
+        ``w · (x − μ_w) / σ_w``. Subtracting the mean first keeps the background from biasing
+        the statistics while preventing a flat bright wall from being shaped into a Gaussian
+        blob that looks close to face space.
 
         Parameters
         ----------
@@ -212,16 +246,19 @@ class EigenfaceRecognizer:
         ValueError
             If the images do not have the size of ``window``.
         """
-        X = np.asarray(X, dtype=np.float64)
-        if X.ndim == 3:
-            X = X.reshape(len(X), -1)
-        X = np.atleast_2d(X)
-        if self.window is not None:
-            if X.shape[1] != self.window.size:
-                raise ValueError(f"images have {X.shape[1]} pixels, the window "
-                                 f"{self.window.size}")
-            X = X * self.window
-        return standardize_rows(X) if self.standardize else X
+        rows = self._as_rows(X)
+        if self.window is None:
+            return standardize_rows(rows) if self.standardize else rows
+        if not self.standardize:
+            return rows * self.window
+        weights = self.window / self.window.sum()
+        mean = rows @ weights
+        centred = rows - mean[:, None]
+        std = np.sqrt((centred**2) @ weights)
+        normalised = np.divide(
+            centred, std[:, None], out=np.zeros_like(centred), where=std[:, None] > 1e-8
+        )
+        return normalised * self.window
 
     def _fitted(self) -> EigenfaceModel:
         """Return the face space, or fail if :meth:`fit` has not been called."""
@@ -318,6 +355,8 @@ class EigenfaceRecognizer:
         P = self.prepare(X)
         labels, distances = self._nearest(P)
         dffs = self._fitted().distance_from_face_space(P)  # ε (Eq. 9)
+        if self.standardize:
+            dffs = np.where(self.row_std(X) < self.min_std, np.inf, dffs)
         predictions = []
         for label, distance, eps in zip(labels, distances, dffs, strict=True):
             near_class, near_face = distance < self.theta_class, eps < self.theta_face

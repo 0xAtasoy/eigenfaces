@@ -69,18 +69,20 @@ The commands below then work without the `uv run` prefix.
 uv run eigenfaces-demo --people <member1> <member2>
 ```
 
-The window shows the camera picture with the face box and the label — **green** for a known
-person, **red** "Unknown", **grey** "Not a face", **yellow** while enrolling — and a side panel
-with the input crop, its reconstruction from face space, both thresholds, the nearest person, the
-distance to that person, the distance from face space, the face-map $\varepsilon$, the enrolled
-people and the keys. The reconstruction shows the crop as the model sees it: after the Gaussian
-window and standardisation. When no face is found, the camera view says **no face** (grey, top
-left).
+The window shows the camera picture with a corner-bracket face box, translucent label pill —
+**green** for a known person, **red** "Unknown", **grey** "Not a face", **amber** while
+enrolling — and bottom HUD bar (active detector, FPS, enrolment progress), next to a dark-slate
+side dashboard with the input crop, its reconstruction from face space, live gauge bars for class
+distance ($\varepsilon_k$ vs $\theta_\text{class}$) and distance from face space (DFFS vs
+$\theta_\text{face}$), per-person distance bars, the face-map $\varepsilon$, enrolled people and
+shortcut chips. The reconstruction shows the crop as the model sees it: after the Gaussian window
+and weighted standardisation. When no face is found, the camera view shows a **no face** pill
+(top left).
 
 **Pipeline for every frame.** Locate the face (YuNet or our face map) → align it to a 112 × 92
-grey crop → multiply the crop by the paper's **Gaussian window** $\sigma = (40, 30)$ pixels,
-centred on the face ("eliminating the background"; notebook 4.6) → standardise it → project it
-into face space → nearest enrolled crop (cosine distance) → the two thresholds.
+grey crop → weighted-standardise it and multiply by the paper's **Gaussian window**
+$\sigma = (40, 30)$ pixels, centred on the face ("eliminating the background"; notebook 4.6) →
+project it into face space → nearest enrolled crop (cosine distance) → the two thresholds.
 
 | Key | Action |
 |---|---|
@@ -91,7 +93,7 @@ into face space → nearest enrolled crop (cosine distance) → the two threshol
 | **P** | screenshot to `results/demo_<time>.png` (git-ignored: it shows faces) |
 | **Q** / **ESC** | quit |
 
-The trackbar **theta_class x1000** shows the calibrated $\theta_\text{class}$ and lets you move it
+The trackbar **theta x1000** shows the calibrated $\theta_\text{class}$ and lets you move it
 by hand.
 
 Options: `--from-photos` enrols the "enrolled" members of `data/team/roles.json` from their
@@ -126,19 +128,20 @@ background changes (notebook 4.6), so the demo uses it only on its aligned crops
   their own other crops. Both thresholds are printed in the terminal. On our photos this
   calibration is still too loose for a stranger in the same room (notebook 5.2): use the
   trackbar to tighten it.
-- $\theta_\text{face}$ is 1.6 × the 99th percentile of the distance from face space of the
-  enrolled crops.
+- $\theta_\text{face}$ is 1.45 × the larger 99th percentile of the distance from face space over
+  the enrolled crops and the background AT&T faces.
 
-**Why our detector needs the enrolled faces.** Our face-map detector (key **D**) slides a
-28 × 23 window over the frame at 8 face sizes and picks the window closest to face space. With
-a face space of AT&T faces only, a bright wall of our room was closer to face space than a real
-webcam face; with the enrolled crops from the same camera in face space, and flat windows
-skipped, it finds the face more often. Before anybody is enrolled (and while enrolling) it
-therefore shows a **guide box**: put the face in the box with the eyes on the line and press 1.
-Afterwards it tracks the face near the previous box and searches the whole frame every 15 frames,
-restricted to where the picture moves (as the paper does). It is our method, not a product
-detector: on still photos it is much less reliable than YuNet (notebook 5.5), which stays the
-default.
+**Our face-map detector.** Our face-map detector (key **D**) slides a tight 24 × 22 inner-face
+window (eyes, nose, mouth — excluding hair, walls and shoulders) over the frame at 10 face sizes
+scaled proportionally to the frame height. It scores every window in one FFT pass using the
+window-normalised distance from face space (DFFS) plus the Mahalanobis distance *in* face space
+(DIFS) with a positive mean-face correlation gate, and rejects windows above a threshold
+calibrated from the training faces (so an empty white wall reports **no face**). Before anybody
+is enrolled (and while enrolling) it shows a **guide box**: put the face in the box with the eyes
+on the line and press 1. Afterwards it tracks the face near the previous box and searches the
+whole frame every 15 frames, preferring moving regions (as the paper does). YuNet remains the
+default because it also provides 5 landmarks for alignment and is faster and more reliable on
+still photos (notebook 5.5).
 
 **Class script.**
 
@@ -221,7 +224,7 @@ recognition experiments honest. Without a camera, `--video clip.mp4` reads a rec
   face it does not know:
 
   ```json
-  {"enrolled": ["berke", "levent"], "unknown": ["ozan"]}
+  {"enrolled": ["ozan", "levent"], "unknown": ["berke"]}
   ```
 
   Without this file every folder counts as enrolled.
@@ -258,6 +261,7 @@ src/eigenfaces/
   baselines.py                 comparison methods only: Fisherfaces, LBPH, ArcFace
   yunet.py                     YuNet wrapper (helper: face location only)
   camera.py                    camera / video input for Windows, macOS, Linux
+  hud.py                       shared OpenCV HUD and dashboard drawing primitives
   capture.py                   eigenfaces-capture
   demo.py                      eigenfaces-demo
   viz.py                       plot style and helpers
@@ -293,17 +297,24 @@ uv run ruff check .
 uv run python scripts/run_notebook.py
 ```
 
-The 42 tests include `tests/test_demo_headless.py`, which runs the whole demo without a camera
-on the synthetic video, and `tests/test_window.py` (the Gaussian window, the per-frame line and
-"no face" on an empty scene).
+The 53 tests include `tests/test_demo_headless.py`, which runs the whole demo without a camera
+on the synthetic video, `tests/test_window.py` (the Gaussian window, white-wall rejection,
+live-enrolment threshold stability, the per-frame line and "no face" on an empty scene), and
+`tests/test_hud.py` (the shared OpenCV HUD and dashboard rendering for `demo.py` and
+`capture.py`).
 
 ## AI tools
 
-We used **Claude** (chat) to discuss the paper and plan the project, and **Claude Code**
-(Anthropic's coding assistant) to write and review the code, tests, notebook text and this
-README, step by step from our own prompts. Every number in the notebook comes from running the
-code; we checked the code against the paper ourselves. The prompts are in `docs/AI_USAGE.md` and
-`docs/PHASE2_PROMPTS.md`, and the final report discloses the use in detail.
+We used **Claude** (chat) to discuss the paper and plan the project, **Claude Code**
+(Anthropic's coding assistant) to write the initial code, tests, notebook text and this README
+step by step from our prompts, and **Google Antigravity (Gemini)** to audit the project,
+diagnose and fix live webcam demo issues (white-wall rejection, weighted standardisation with
+the Gaussian window, the inner-face DIFS + DFFS side-lighting-invariant face-map detector, and
+live-enrolment threshold calibration), modernize the OpenCV HUD/dashboard UI in `demo.py` and
+`capture.py` (`hud.py`), add regression tests, and align Section 5 of the notebook with the
+executed results. Every number in the notebook comes from running the code; we checked the code
+against the paper and course brief ourselves. All prompts are recorded in `PROMPTS.md`, and the
+final report discloses the use in detail.
 
 ## References
 

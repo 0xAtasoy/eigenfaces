@@ -87,3 +87,50 @@ def test_tracking_searches_only_near_the_previous_box():
     detector = FaceMapDetector(model, (28, 23), face_heights=(28,))
     (x, y, w, h), _ = detector.detect(frame, near=(148.0, 58.0, 23.0, 28.0))
     assert abs(x - 150) <= 3 and abs(y - 60) <= 3
+
+
+def test_detector_difs_crop_region_and_threshold_rejection():
+    rng = np.random.default_rng(5)
+    faces = rng.random((30, 24 * 22))
+    model = fit_eigenfaces(standardize(faces), 10)
+    detector = FaceMapDetector(
+        model,
+        (24, 22),
+        difs_weight=2.0,
+        rho=0.2,
+        min_mean_corr=0.4,
+        crop_region=(32, 96, 16, 76),
+        threshold=1.0,
+    )
+    scores = detector.score_rows(standardize(faces))
+    assert scores.shape == (30,) and np.all(scores >= 0)
+    # A flat wall or smooth gradient must be rejected cleanly
+    assert detector.detect(np.full((240, 320), 0.8)) is None
+    assert detector.detect(rng.random((240, 320)) * 0.01 + 0.8) is None
+
+
+def test_detector_mean_corr_tolerates_strong_side_lighting():
+    rng = np.random.default_rng(6)
+    h, w = 24, 22
+    yy, xx = np.mgrid[0:h, 0:w]
+    # Symmetric face-like template: dark eye row + dark mouth row on bright oval
+    template = 0.7 - 0.35 * np.exp(-((yy - 7) ** 2) / 4.0) - 0.25 * np.exp(-((yy - 18) ** 2) / 3.0)
+    faces = np.stack([
+        np.clip(template + 0.05 * rng.normal(size=(h, w)), 0.0, 1.0) for _ in range(30)
+    ]).reshape(30, -1)
+    model = fit_eigenfaces(standardize(faces), 10)
+    detector = FaceMapDetector(
+        model, (h, w), face_heights=(h,), difs_weight=1.0, min_mean_corr=0.4, min_std=0.03
+    )
+    # Apply strong left-to-right side-lighting gradient onto the face inside a dark scene
+    ramp = np.linspace(0.25, 1.25, w)[None, :]
+    side_lit = np.clip(template * ramp, 0.0, 1.0)
+    scene = np.full((60, 60), 0.1)
+    scene[18:18 + h, 19:19 + w] = side_lit
+    found = detector.detect(scene)
+    assert found is not None
+    (x, y, _, _), _ = found
+    assert abs(x - 19) <= 2 and abs(y - 18) <= 2
+    # A smooth horizontal wall gradient (high raw std, tiny non-ramp detail) must still be rejected
+    wall_grad = np.tile(np.linspace(0.35, 0.85, 60), (60, 1))
+    assert detector.detect(wall_grad) is None
