@@ -84,12 +84,19 @@ into face space → nearest enrolled crop (cosine distance) → the two threshol
 
 | Key | Action |
 |---|---|
-| **1 – 9** | enrol the person with that number (names from `--people`): move the head slowly until 30 crops are collected |
+| **1 – 9** | enrol the person with that number (names from `--people`): follow the yellow instructions until 40 crops are collected (about 30 s) |
 | **D** | switch the face locator: YuNet (helper) ↔ our face-map detector |
 | **R** | reset: forget every enrolled person |
 | **[** / **]** | $\theta_\text{face}$ × 0.9 / × 1.1 |
 | **P** | screenshot to `results/demo_<time>.png` (git-ignored: it shows faces) |
 | **Q** / **ESC** | quit |
+
+**Guided enrolment.** The demo gives 10 instructions and keeps 4 crops for each: straight, left,
+right, up, down, smile, closer, further, glasses off, straight again. After a new instruction it
+waits 1.5 s (4 s for the glasses), then keeps a crop every 0.4 s; it pauses while no face is found
+or the face runs off the picture. Keep your glasses on until the glasses step, so that you are
+enrolled with and without them; without glasses just look straight. With our face-map detector
+the face has to stay in the guide box, so "closer" and "further" become "straight".
 
 The trackbar **theta_class x1000** shows the calibrated $\theta_\text{class}$ and lets you move it
 by hand.
@@ -143,7 +150,7 @@ default.
 **Class script.**
 
 1. `uv run eigenfaces-demo --people <member1> <member2>` on the instructor's camera.
-2. Member 1 presses **1** and moves the head slowly until the enrolment is done; then member 2
+2. Member 1 presses **1** and follows the instructions until the enrolment is done; then member 2
    presses **2**. Both are recognised (green).
 3. The third member, never enrolled, steps in front of the camera: **Unknown** (red). With
    nobody in the picture the view says **no face**.
@@ -293,9 +300,9 @@ uv run ruff check .
 uv run python scripts/run_notebook.py
 ```
 
-The 42 tests include `tests/test_demo_headless.py`, which runs the whole demo without a camera
-on the synthetic video, and `tests/test_window.py` (the Gaussian window, the per-frame line and
-"no face" on an empty scene).
+The 48 tests include `tests/test_demo_headless.py`, which runs the whole demo without a camera
+on the synthetic video, `tests/test_enrolment.py` (the guided enrolment) and
+`tests/test_window.py` (the Gaussian window, the per-frame line and "no face" on an empty scene).
 
 ## AI tools
 

@@ -18,9 +18,12 @@ Faces are located by YuNet (a helper that only finds faces) or by our own face-m
 (distance from face space at every position, :mod:`eigenfaces.face_map`); key D switches.
 
 People are enrolled live (keys 1-9 for the names given with ``--people``) or from their photos
-in ``data/team`` (``--from-photos``). ``--headless`` runs without a window and prints one line per
-frame, for tests with ``--video``; ``--log FILE`` writes the same lines to a file, also in the
-live window, so that a live test can be evaluated afterwards.
+in ``data/team`` (``--from-photos``). The live enrolment gives instructions (look straight, turn
+left, ...) and keeps a few crops for each, so that the crops are not all the same.
+
+``--headless`` runs without a window and prints one line per frame, for tests with ``--video``;
+``--log FILE`` writes the same lines to a file, also in the live window, so that a live test can
+be evaluated afterwards.
 """
 
 import argparse
@@ -28,16 +31,16 @@ import sys
 import time
 import unicodedata
 from collections import Counter, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TextIO
+from typing import NamedTuple, TextIO
 
 import cv2
 import numpy as np
 
 from eigenfaces import config
-from eigenfaces.align import align_face, crop_box, standardize, to_grey
+from eigenfaces.align import align_face, crop_box, outside_fraction, standardize, to_grey
 from eigenfaces.camera import CameraError, FrameSource
 from eigenfaces.data import load_att_aligned_cached, load_person_photos, read_roles, write_image
 from eigenfaces.eigenfaces import fit_eigenfaces
@@ -58,8 +61,10 @@ MIN_STD_SHARE = 0.55  # min_std = max(floor, share x median std of the enrolled 
 MIN_STD_NO_ENROLMENT = 0.08
 THETA_FACE_FACTOR = 1.6  # θ_face = factor x 99th percentile of the enrolled crops' ε
 GUIDE_HEIGHT = 0.62  # height of the guide box as a share of the frame height
-ENROL_CROPS = 30  # crops per live enrolment ...
-ENROL_EVERY = 2  # ... keeping every 2nd frame
+ENROL_PER_STEP = 4  # crops kept for every enrolment instruction (ENROL_STEPS)
+ENROL_INTERVAL_S = 0.4  # seconds between two of these crops
+ENROL_SETTLE_S = 1.5  # seconds to follow a new instruction before its first crop
+ENROL_MAX_OUTSIDE = 0.05  # skip frames where more of the aligned crop lies outside the picture
 LABEL_HISTORY = 7  # the shown label is the majority of the last 7 frames
 FULL_SEARCH_EVERY = 15  # frames between two full face-map searches while tracking
 SMOOTH_OLD = 0.6  # box = 0.6 old + 0.4 new
@@ -77,6 +82,29 @@ _FONT = cv2.FONT_HERSHEY_SIMPLEX
 _GREEN, _RED, _GREY = (0, 200, 0), (0, 0, 255), (160, 160, 160)  # BGR
 _YELLOW, _WHITE, _BLACK = (0, 255, 255), (255, 255, 255), (0, 0, 0)
 _TURKISH = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+
+
+class EnrolStep(NamedTuple):
+    """One instruction of the live enrolment."""
+
+    text: str
+    settle: float = ENROL_SETTLE_S
+    changes_distance: bool = False  # not possible with the guide box of our detector
+
+
+ENROL_STEPS = (
+    EnrolStep("Look straight into the camera"),
+    EnrolStep("Turn your head a bit LEFT"),
+    EnrolStep("Turn your head a bit RIGHT"),
+    EnrolStep("Look a bit UP"),
+    EnrolStep("Look a bit DOWN"),
+    EnrolStep("Smile"),
+    EnrolStep("Come a bit CLOSER", changes_distance=True),
+    EnrolStep("Move a bit FURTHER away", changes_distance=True),
+    EnrolStep("Take your GLASSES off (none: look straight)", settle=4.0),
+    EnrolStep("Look straight again"),
+)
+ENROL_CROPS = ENROL_PER_STEP * len(ENROL_STEPS)
 
 
 # -- building the models ----------------------------------------------------------------------
@@ -274,6 +302,8 @@ class FrameResult:
         Distance from face space of our detector's window (NaN with YuNet).
     enrolling : str or None
         Name of the person being enrolled in this frame.
+    off_frame : bool
+        While enrolling: the face runs off the picture, so the crop is not kept.
     per_person : dict
         ``{name: distance}`` to each enrolled person's nearest enrolment image.
     """
@@ -286,6 +316,7 @@ class FrameResult:
     reconstruction: np.ndarray | None = None
     eps_map: float = float("nan")
     enrolling: str | None = None
+    off_frame: bool = False
     per_person: dict[str, float] = field(default_factory=dict)
 
 
@@ -308,6 +339,8 @@ class Demo:
         Start with our face-map detector instead of YuNet.
     use_window : bool
         Multiply the crops by the paper's Gaussian window (see :func:`build_recognizer`).
+    clock : callable
+        Current time in seconds; paces the enrolment (the tests pass a fake clock).
     """
 
     def __init__(
@@ -319,6 +352,7 @@ class Demo:
         far: float = 0.01,
         use_face_map: bool = False,
         use_window: bool = True,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.background = background
         self.yunet = yunet
@@ -332,8 +366,11 @@ class Demo:
         self.face_map = build_face_map_detector(background)
         self.builds = 0  # counts rebuilds, so that the window can sync its trackbar
         self.enrolling: str | None = None
+        self.enrol_status = ""  # what the enrolment is waiting for, shown in the window
+        self._clock = clock
         self._enrol_crops: list[np.ndarray] = []
-        self._enrol_frames = 0
+        self._enrol_step = 0
+        self._next_crop_at = 0.0
         self._track: Box | None = None
         self._labels: deque[str] = deque(maxlen=LABEL_HISTORY)
         self._motion: deque[np.ndarray] = deque(maxlen=MOTION_LAG + 1)
@@ -365,8 +402,50 @@ class Demo:
             print(f"no person for key {key}; give names with --people", flush=True)
             return
         self.enrolling = self.people[key - 1]
-        self._enrol_crops, self._enrol_frames = [], 0
+        self.enrol_status = "Get ready"
+        self._enrol_crops = []
+        self._begin_enrol_step(0)
         self.reset_tracking()
+
+    @property
+    def enrol_count(self) -> int:
+        """Number of crops kept so far in the current enrolment."""
+        return len(self._enrol_crops)
+
+    @property
+    def enrol_instruction(self) -> str:
+        """What the person being enrolled should do now."""
+        step = ENROL_STEPS[self._enrol_step]
+        if step.changes_distance and self.use_face_map:  # the face must stay in the guide box
+            step = ENROL_STEPS[0]
+        return step.text
+
+    def _begin_enrol_step(self, index: int) -> None:
+        """Give instruction ``index`` and leave the person time to follow it."""
+        self._enrol_step = index
+        self._next_crop_at = self._clock() + ENROL_STEPS[index].settle
+
+    def _enrol(self, result: FrameResult) -> None:
+        """Keep the crop of this frame if it is time for one; finish after the last crop."""
+        name, now = self.enrolling, self._clock()
+        new_step = self.enrol_count % ENROL_PER_STEP == 0  # no crop for this instruction yet
+        if result.crop is None:
+            self.enrol_status = "No face - look into the camera"
+        elif result.off_frame:
+            self.enrol_status = "Too close or at the edge - move to the centre"
+        elif now >= self._next_crop_at:
+            self.enrol_status = "Capturing"
+            self._enrol_crops.append(result.crop)
+            self._next_crop_at = now + ENROL_INTERVAL_S
+            if self.enrol_count % ENROL_PER_STEP == 0 and self.enrol_count < ENROL_CROPS:
+                self._begin_enrol_step(self._enrol_step + 1)
+        elif new_step:
+            self.enrol_status = f"Get ready ... {self._next_crop_at - now:.1f} s"
+        result.label = f"enrolling {name} {self.enrol_count}/{ENROL_CROPS}"
+        if self.enrol_count == ENROL_CROPS:
+            self.enrolling = None
+            self.add_person(name, np.stack(self._enrol_crops))
+            self.rebuild()
 
     def reset(self) -> None:
         """Forget every enrolled person and the tracking."""
@@ -398,20 +477,10 @@ class Demo:
         self._motion.append(cv2.resize(grey, MOTION_SIZE, interpolation=cv2.INTER_AREA))
         result = self._locate(frame, grey)
         result.enrolling = self.enrolling
-        if result.crop is None:
-            if self.enrolling:
-                result.label = f"enrolling {self.enrolling} {len(self._enrol_crops)}/{ENROL_CROPS}"
-            return result
-
         if self.enrolling:
-            self._enrol_frames += 1
-            if self._enrol_frames % ENROL_EVERY == 0:
-                self._enrol_crops.append(result.crop)
-            result.label = f"enrolling {self.enrolling} {len(self._enrol_crops)}/{ENROL_CROPS}"
-            if len(self._enrol_crops) >= ENROL_CROPS:
-                name, self.enrolling = self.enrolling, None
-                self.add_person(name, np.stack(self._enrol_crops))
-                self.rebuild()
+            self._enrol(result)
+            return result
+        if result.crop is None:
             return result
 
         if self.recognizer is not None:
@@ -438,11 +507,13 @@ class Demo:
             faces = self.yunet.detect(frame)
             if not faces:
                 return FrameResult()
-            box = faces[0].box
+            box, landmarks = faces[0].box, faces[0].landmarks
             if self._track is not None and jumped(self._track, box):
                 self._labels.clear()
             self._track = box
-            return FrameResult(box=box, crop=align_face(frame, faces[0].landmarks))
+            off_frame = (self.enrolling is not None
+                         and outside_fraction(landmarks, frame.shape) > ENROL_MAX_OUTSIDE)
+            return FrameResult(box=box, crop=align_face(frame, landmarks), off_frame=off_frame)
 
         if self.enrolling or self.recognizer is None:  # our detector needs enrolled faces
             box = guide_box(frame.shape)
@@ -526,10 +597,12 @@ def draw_view(frame: np.ndarray, result: FrameResult, demo: Demo, fps: float) ->
             cv2.line(view, (x, eye_y), (x + w, eye_y), _YELLOW, 1, cv2.LINE_AA)
         if result.label:
             _text(view, result.label, (x, max(25, y - 10)), color, 0.8)
-    else:
+    elif not demo.enrolling:
         _text(view, "no face", (10, 30), _GREY, 0.8)
     if demo.enrolling:
-        _text(view, "move your head slowly", (10, view.shape[0] - 20), _YELLOW, 0.7)
+        _text(view, demo.enrol_instruction, (10, 30), _YELLOW, 0.75)
+        _text(view, f"{demo.enrol_count}/{ENROL_CROPS}  {demo.enrol_status}",
+              (10, view.shape[0] - 20), _YELLOW, 0.65)
     elif result.guide:
         first = demo.people[0] if demo.people else "a name given with --people"
         _text(view, "face in the box, eyes on the line, then press 1", (10, view.shape[0] - 45),
