@@ -20,29 +20,39 @@ Faces are located by YuNet (a helper that only finds faces) or by our own face-m
 (distance from face space at every position, :mod:`eigenfaces.face_map`); key D switches.
 
 People are enrolled live (keys 1-9 for the names given with ``--people``) or from their photos
-in ``data/team`` (``--from-photos``). ``--headless`` runs without a window and prints one line per
-frame, for tests with ``--video``; ``--log FILE`` writes the same lines to a file, also in the
-live window, so that a live test can be evaluated afterwards.
+in ``data/team`` (``--from-photos``). The live enrolment gives 10 guided instructions (look
+straight, turn left, right, up, down, smile, closer, further, glasses off, straight again) and
+keeps 4 crops for each (40 crops total), while also collecting room windows beside the face.
+
+``--headless`` runs without a window and prints one line per frame, for tests with ``--video``;
+``--log FILE`` writes the same lines to a file, also in the live window, so that a live test can
+be evaluated afterwards.
 """
 
 import argparse
 import sys
 import time
 from collections import Counter, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TextIO
+from typing import NamedTuple, TextIO
 
 import cv2
 import numpy as np
 
 from eigenfaces import config, hud
-from eigenfaces.align import align_face, crop_box, standardize, to_grey
+from eigenfaces.align import align_face, crop_box, outside_fraction, standardize, to_grey
 from eigenfaces.camera import CameraError, FrameSource
-from eigenfaces.data import load_att_aligned_cached, load_person_photos, read_roles, write_image
+from eigenfaces.data import (
+    load_att_aligned_cached,
+    load_person_photos,
+    read_image,
+    read_roles,
+    write_image,
+)
 from eigenfaces.eigenfaces import fit_eigenfaces
-from eigenfaces.face_map import Box, FaceMapDetector, box_sum
+from eigenfaces.face_map import Box, FaceMapDetector, box_sum, room_windows
 from eigenfaces.recognition import (
     NOT_A_FACE,
     UNKNOWN,
@@ -59,18 +69,20 @@ DETECTOR_WINDOW = (24, 22)  # (h, w) of the inner-face detector space
 DETECTOR_COMPONENTS = 15  # eigenfaces of the inner-face detector
 DETECTOR_DIFS_WEIGHT = 2.0  # weight of the Mahalanobis distance in face space (DIFS)
 DETECTOR_MIN_CORR = 0.40  # minimum cosine similarity with the standardised mean face
-DETECTOR_THRESHOLD_PERCENTILE = 80.0  # training-score percentile for rejecting empty scenes
+DETECTOR_THRESHOLD_PERCENTILE = 80.0  # fallback percentile when no room space is available
 MIN_STD_FLOOR = 0.04  # plain wall std floor
 MIN_STD_SHARE = 0.45  # min_std = max(floor, share x median inner-face std of enrolled crops)
 MIN_STD_NO_ENROLMENT = 0.06
+ROOM_COMPONENTS = 20  # eigenvectors of the room space of our detector
+ROOM_MIN_WINDOWS = 100  # fewer room windows: fall back to the face-only calibrated threshold
 RECOG_MIN_STD_SHARE = 0.35  # recognizer rejects flatter crops as "Not a face"
 SINGLE_PERSON_MIN_THETA_SHARE = 0.20  # floor on theta_class / t_stranger with 1 enrolled person
 THETA_FACE_FACTOR = 1.45  # θ_face = factor x max 99th percentile ε of enrolled and AT&T faces
 GUIDE_HEIGHT = 0.62  # height of the guide box as a share of the frame height
-ENROL_CROPS = 30  # crops per live enrolment ...
-ENROL_EVERY = 4  # ... minimum frames between kept crops
-ENROL_MAX_WAIT = 10  # ... keep a crop anyway after this many frames if the head stays still
-ENROL_MIN_DIFF = 0.025  # ... RMS grey difference from the last kept crop to encourage pose spread
+ENROL_PER_STEP = 4  # crops kept for every enrolment instruction (ENROL_STEPS)
+ENROL_INTERVAL_S = 0.4  # seconds between two of these crops
+ENROL_SETTLE_S = 1.5  # seconds to follow a new instruction before its first crop
+ENROL_MAX_OUTSIDE = 0.05  # skip frames where more of the aligned crop lies outside the picture
 LABEL_HISTORY = 7  # the shown label is the majority of the last 7 frames
 FULL_SEARCH_EVERY = 15  # frames between two full face-map searches while tracking
 SMOOTH_OLD = 0.6  # box = 0.6 old + 0.4 new
@@ -85,6 +97,29 @@ WINDOW = "eigenfaces-demo"
 TRACKBAR = "theta x1000"
 
 
+class EnrolStep(NamedTuple):
+    """One instruction of the guided live enrolment."""
+
+    text: str
+    settle: float = ENROL_SETTLE_S
+    changes_distance: bool = False  # not possible with the fixed guide box of our detector
+
+
+ENROL_STEPS = (
+    EnrolStep("Look straight into the camera"),
+    EnrolStep("Turn your head a bit LEFT"),
+    EnrolStep("Turn your head a bit RIGHT"),
+    EnrolStep("Look a bit UP"),
+    EnrolStep("Look a bit DOWN"),
+    EnrolStep("Smile"),
+    EnrolStep("Come a bit CLOSER", changes_distance=True),
+    EnrolStep("Move a bit FURTHER away", changes_distance=True),
+    EnrolStep("Take your GLASSES off (none: look straight)", settle=4.0),
+    EnrolStep("Look straight again"),
+)
+ENROL_CROPS = ENROL_PER_STEP * len(ENROL_STEPS)
+
+
 # -- building the models ----------------------------------------------------------------------
 
 
@@ -94,51 +129,75 @@ def _small_crops(crops: np.ndarray) -> np.ndarray:
     h, w = DETECTOR_WINDOW
     sub = np.asarray(crops, dtype=np.float64)[:, y0:y1, x0:x1]
     small = [cv2.resize(c, (w, h), interpolation=cv2.INTER_AREA) for c in sub]
-    return np.stack(small).reshape(len(small), -1)
+    return np.stack(small).reshape(len(crops), -1)
 
 
 def build_face_map_detector(
     background: np.ndarray,
     enrolled: dict[str, np.ndarray] | None = None,
     n_components: int = DETECTOR_COMPONENTS,
+    room: np.ndarray | None = None,
 ) -> FaceMapDetector:
-    """Build our face-map detector from the AT&T crops and the enrolled crops.
+    """Build our inner-face DIFS + DFFS face-map detector from AT&T and enrolled crops.
 
-    Uses the tight inner-face region (eyes, nose, mouth; ``DETECTOR_REGION``) resized to
-    24 x 22 so that room walls, door frames, hair and shoulders do not dominate the template.
-    Combines DFFS with the Mahalanobis distance in face space (DIFS) and a positive mean-face
-    correlation gate, searches face heights proportionally to the frame height, and calibrates
-    ``threshold`` from the training faces so that empty walls return ``None`` ("no face").
+    Only the inner face (:data:`DETECTOR_REGION`, eyes to mouth) is modelled, so room walls,
+    hair and shoulders cannot distort the detector subspace. Every window is scored by
+    normalised DFFS plus weighted Mahalanobis distance in face space (DIFS) with a side-lighting-
+    invariant mean-face correlation gate.
+
+    When ``room`` windows (random patches beside the face collected during enrolment) are
+    provided, a second eigenspace of the room is added and the rejection threshold is calibrated
+    between the enrolled faces and the room windows. Otherwise the threshold is calibrated from
+    the training face scores so empty scenes still report "no face".
 
     Parameters
     ----------
     background : np.ndarray
-        ``(n, 112, 92)`` aligned face crops (AT&T).
+        ``(n, 112, 92)`` aligned AT&T crops.
     enrolled : dict, optional
         ``{name: (m, 112, 92) crops}`` of the enrolled people.
     n_components : int
-        Number of eigenfaces.
+        Number of eigenfaces of the detector.
+    room : np.ndarray, optional
+        ``(m, h * w)`` standardised room windows (:func:`eigenfaces.face_map.room_windows`).
 
     Returns
     -------
     FaceMapDetector
-        Detector with proportional face heights and a calibrated rejection threshold.
+        Ready-to-use multi-scale detector with a calibrated rejection threshold.
     """
     rows = [_small_crops(background)]
-    enrolled_rows = [_small_crops(c) for c in (enrolled or {}).values() if len(c)]
-    if enrolled_rows:
-        stacked = np.vstack(enrolled_rows)
+    enrolled_rows = [_small_crops(crops) for crops in (enrolled or {}).values() if len(crops)]
+    stacked = np.vstack(enrolled_rows) if enrolled_rows else None
+    if stacked is not None:
+        rows.append(stacked)
         min_std = max(MIN_STD_FLOOR, MIN_STD_SHARE * float(np.median(stacked.std(axis=1))))
-        rows += enrolled_rows
     else:
         min_std = MIN_STD_NO_ENROLMENT
     training = standardize(np.vstack(rows))
+    k = min(n_components, len(training) - 1)
     full = fit_eigenfaces(training)
-    k = min(n_components, full.n_components)
     model = full.truncate(k)
     rem_dims = max(1, training.shape[1] - k)
     rem_var = float(full.eigenvalues[k:].sum())
     rho = rem_var / rem_dims if rem_var > 0 else float(model.eigenvalues[-1]) * 0.5
+
+    if room is not None and len(room) >= ROOM_MIN_WINDOWS and stacked is not None:
+        space = fit_eigenfaces(room)
+        space = space.truncate(min(ROOM_COMPONENTS, space.n_components))
+        detector = FaceMapDetector(
+            model,
+            DETECTOR_WINDOW,
+            min_std=min_std,
+            room=space,
+            difs_weight=DETECTOR_DIFS_WEIGHT,
+            rho=rho,
+            min_mean_corr=DETECTOR_MIN_CORR,
+            crop_region=DETECTOR_REGION,
+        )
+        detector.calibrate(standardize(stacked), room)
+        return detector
+
     detector = FaceMapDetector(
         model,
         DETECTOR_WINDOW,
@@ -306,9 +365,12 @@ class FrameResult:
         The crop as the model sees it (after the window and standardisation), rebuilt from
         face space and shown in the grey levels of the windowed crop.
     eps_map : float
-        Distance from face space of our detector's window (NaN with YuNet).
+        Score of our detector's window: ``ε`` (or DFFS+DIFS), or ``score² − ε_room²`` once it
+        knows the room (NaN with YuNet).
     enrolling : str or None
         Name of the person being enrolled in this frame.
+    off_frame : bool
+        While enrolling: the face runs off the picture, so the crop is not kept.
     per_person : dict
         ``{name: distance}`` to each enrolled person's nearest enrolment image.
     """
@@ -321,6 +383,7 @@ class FrameResult:
     reconstruction: np.ndarray | None = None
     eps_map: float = float("nan")
     enrolling: str | None = None
+    off_frame: bool = False
     per_person: dict[str, float] = field(default_factory=dict)
 
 
@@ -343,6 +406,8 @@ class Demo:
         Start with our face-map detector instead of YuNet.
     use_window : bool
         Multiply the crops by the paper's Gaussian window (see :func:`build_recognizer`).
+    clock : callable
+        Current time in seconds; paces guided enrolment (tests pass a fake clock).
     """
 
     def __init__(
@@ -354,6 +419,7 @@ class Demo:
         far: float = 0.01,
         use_face_map: bool = False,
         use_window: bool = True,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.background = background
         self.yunet = yunet
@@ -363,12 +429,18 @@ class Demo:
         self.use_face_map = use_face_map
         self.use_window = use_window
         self.enrolled: dict[str, np.ndarray] = {}
+        self.room: dict[str, np.ndarray] = {}  # room windows seen while enrolling each person
         self.recognizer: EigenfaceRecognizer | None = None
         self.face_map = build_face_map_detector(background)
         self.builds = 0  # counts rebuilds, so that the window can sync its trackbar
         self.enrolling: str | None = None
+        self.enrol_status = ""  # what the enrolment is waiting for, shown in the window
+        self._clock = clock
         self._enrol_crops: list[np.ndarray] = []
-        self._enrol_frames = 0
+        self._enrol_room: list[np.ndarray] = []
+        self._rng = np.random.default_rng(config.SEED)
+        self._enrol_step = 0
+        self._next_crop_at = 0.0
         self._track: Box | None = None
         self._labels: deque[str] = deque(maxlen=LABEL_HISTORY)
         self._motion: deque[np.ndarray] = deque(maxlen=MOTION_LAG + 1)
@@ -380,37 +452,100 @@ class Demo:
         return "face map (ours)" if self.use_face_map else "YuNet (helper)"
 
     @property
+    def enrol_count(self) -> int:
+        """Return number of crops kept so far in the current enrolment."""
+        return len(self._enrol_crops)
+
+    @property
+    def enrol_step_index(self) -> int:
+        """Return zero-based index of the current guided enrolment step."""
+        return self._enrol_step
+
+    @property
+    def enrol_instruction(self) -> str:
+        """Return what the person being enrolled should do now."""
+        step = ENROL_STEPS[self._enrol_step]
+        if step.changes_distance and self.use_face_map:  # face must stay inside the guide box
+            step = ENROL_STEPS[0]
+        return step.text
+
+    @property
     def enrol_progress(self) -> tuple[int, int]:
         """Return ``(collected, target)`` crops for the active live enrolment."""
-        return len(self._enrol_crops), ENROL_CROPS
+        return self.enrol_count, ENROL_CROPS
 
     # -- enrolment and models ---------------------------------------------------------------
 
-    def add_person(self, name: str, crops: np.ndarray) -> None:
-        """Enrol (or re-enrol) a person from crops, without rebuilding the models."""
+    def add_person(self, name: str, crops: np.ndarray, room: Sequence[np.ndarray] = ()) -> None:
+        """Enrol (or re-enrol) a person from crops, without rebuilding the models.
+
+        ``room`` holds the room windows of the same frames (see :meth:`room_of`).
+        """
         self.enrolled[name] = np.asarray(crops, dtype=np.float64)
+        self.room[name] = np.vstack([
+            np.empty((0, DETECTOR_WINDOW[0] * DETECTOR_WINDOW[1])),
+            *room,
+        ])
         print(f"enrolled {name}: {len(crops)} crops", flush=True)
+
+    def room_of(self, grey: np.ndarray, face: Box) -> np.ndarray:
+        """Cut random windows beside the face: what our detector must not mistake for a face."""
+        return room_windows(
+            grey, face, DETECTOR_WINDOW, self._rng, face_heights=None, crop_region=DETECTOR_REGION
+        )
 
     def rebuild(self) -> None:
         """Rebuild the recognizer and our detector from the enrolled people."""
         self.recognizer = build_recognizer(self.enrolled, self.background, self.n_components,
                                            self.far, window=self.use_window)
-        self.face_map = build_face_map_detector(self.background, self.enrolled or None)
+        room = np.vstack(list(self.room.values())) if self.room else None
+        self.face_map = build_face_map_detector(self.background, self.enrolled or None, room=room)
         self.builds += 1
         self.reset_tracking()
 
     def start_enrolment(self, key: int) -> None:
-        """Start enrolling the person of key ``1-9``."""
+        """Start guided live enrolment for the person of key ``1-9``."""
         if not 1 <= key <= len(self.people):
             print(f"no person for key {key}; give names with --people", flush=True)
             return
         self.enrolling = self.people[key - 1]
-        self._enrol_crops, self._enrol_frames = [], 0
+        self.enrol_status = "Get ready"
+        self._enrol_crops, self._enrol_room = [], []
+        self._begin_enrol_step(0)
         self.reset_tracking()
 
+    def _begin_enrol_step(self, index: int) -> None:
+        """Advance to enrolment instruction ``index`` and allow settle time."""
+        self._enrol_step = index
+        self._next_crop_at = self._clock() + ENROL_STEPS[index].settle
+
+    def _enrol(self, result: FrameResult, grey: np.ndarray) -> None:
+        """Keep the crop of this frame if it is time for one; finish after the last crop."""
+        name, now = self.enrolling, self._clock()
+        new_step = self.enrol_count % ENROL_PER_STEP == 0  # no crop for this instruction yet
+        if result.crop is None:
+            self.enrol_status = "No face - look into the camera"
+        elif result.off_frame:
+            self.enrol_status = "Too close or at the edge - move to the centre"
+        elif now >= self._next_crop_at:
+            self.enrol_status = "Capturing"
+            self._enrol_crops.append(result.crop)
+            if result.box is not None:
+                self._enrol_room.append(self.room_of(grey, result.box))
+            self._next_crop_at = now + ENROL_INTERVAL_S
+            if self.enrol_count % ENROL_PER_STEP == 0 and self.enrol_count < ENROL_CROPS:
+                self._begin_enrol_step(self._enrol_step + 1)
+        elif new_step:
+            self.enrol_status = f"Get ready ... {self._next_crop_at - now:.1f} s"
+        result.label = f"enrolling {name} {self.enrol_count}/{ENROL_CROPS}"
+        if self.enrol_count == ENROL_CROPS and name is not None:
+            self.enrolling = None
+            self.add_person(name, np.stack(self._enrol_crops), self._enrol_room)
+            self.rebuild()
+
     def reset(self) -> None:
-        """Forget every enrolled person and the tracking."""
-        self.enrolled = {}
+        """Forget every enrolled person, room windows and tracking."""
+        self.enrolled, self.room = {}, {}
         self.enrolling = None
         self.rebuild()
 
@@ -438,27 +573,10 @@ class Demo:
         self._motion.append(cv2.resize(grey, MOTION_SIZE, interpolation=cv2.INTER_AREA))
         result = self._locate(frame, grey)
         result.enrolling = self.enrolling
-        if result.crop is None:
-            if self.enrolling:
-                result.label = f"enrolling {self.enrolling} {len(self._enrol_crops)}/{ENROL_CROPS}"
-            return result
-
         if self.enrolling:
-            self._enrol_frames += 1
-            keep = False
-            if not self._enrol_crops:
-                keep = True
-            elif self._enrol_frames >= ENROL_EVERY:
-                rms = float(np.sqrt(np.mean((result.crop - self._enrol_crops[-1]) ** 2)))
-                keep = rms >= ENROL_MIN_DIFF or self._enrol_frames >= ENROL_MAX_WAIT
-            if keep:
-                self._enrol_crops.append(result.crop)
-                self._enrol_frames = 0
-            result.label = f"enrolling {self.enrolling} {len(self._enrol_crops)}/{ENROL_CROPS}"
-            if len(self._enrol_crops) >= ENROL_CROPS:
-                name, self.enrolling = self.enrolling, None
-                self.add_person(name, np.stack(self._enrol_crops))
-                self.rebuild()
+            self._enrol(result, grey)
+            return result
+        if result.crop is None:
             return result
 
         if self.recognizer is not None:
@@ -485,11 +603,15 @@ class Demo:
             faces = self.yunet.detect(frame)
             if not faces:
                 return FrameResult()
-            box = faces[0].box
+            box, landmarks = faces[0].box, faces[0].landmarks
             if self._track is not None and jumped(self._track, box):
                 self._labels.clear()
             self._track = box
-            return FrameResult(box=box, crop=align_face(frame, faces[0].landmarks))
+            off_frame = (
+                self.enrolling is not None
+                and outside_fraction(landmarks, frame.shape) > ENROL_MAX_OUTSIDE
+            )
+            return FrameResult(box=box, crop=align_face(frame, landmarks), off_frame=off_frame)
 
         if self.enrolling or self.recognizer is None:  # our detector needs enrolled faces
             box = guide_box(frame.shape)
@@ -542,9 +664,21 @@ class Demo:
 # -- drawing ------------------------------------------------------------------------------------
 
 
+def _enrol_status_color(status: str) -> tuple[int, int, int]:
+    """Choose emerald for capturing, coral red for warnings, amber while waiting."""
+    low = status.lower()
+    if low.startswith("capturing"):
+        return hud.GREEN
+    if "no face" in low or "centre" in low or "close" in low:
+        return hud.RED
+    return hud.AMBER
+
+
 def _label_color(result: FrameResult, demo: Demo) -> tuple[int, int, int]:
     """Emerald for known, coral red for Unknown, slate grey for Not a face, amber enrolling."""
-    if demo.enrolling or result.guide:
+    if demo.enrolling:
+        return _enrol_status_color(demo.enrol_status)
+    if result.guide:
         return hud.AMBER
     if result.label == UNKNOWN:
         return hud.RED
@@ -554,10 +688,11 @@ def _label_color(result: FrameResult, demo: Demo) -> tuple[int, int, int]:
 
 
 def draw_view(frame: np.ndarray, result: FrameResult, demo: Demo, fps: float) -> np.ndarray:
-    """Camera view with modern corner-bracket box, translucent label pill and bottom HUD strip."""
+    """Camera view with modern corner-bracket box, guided enrolment banner and bottom HUD strip."""
     view = frame.copy()
     fh, fw = view.shape[:2]
     color = _label_color(result, demo)
+    top_pad = 64 if demo.enrolling else 10
 
     if result.box is not None:
         x, y, bw, bh = (int(round(v)) for v in result.box)
@@ -570,7 +705,11 @@ def draw_view(frame: np.ndarray, result: FrameResult, demo: Demo, fps: float) ->
             tw, th = hud.text_size(result.label, 0.58, 1, bold=True)
             pill_w = tw + 14 + 20
             pill_h = th + 12
-            badge_y = y - pill_h - 6 if y - pill_h - 6 >= 10 else min(y + 8, fh - 50 - pill_h)
+            badge_y = (
+                y - pill_h - 6
+                if y - pill_h - 6 >= top_pad
+                else min(max(top_pad, y + 8), fh - 50 - pill_h)
+            )
             badge_x = max(10, min(x, fw - pill_w - 10))
             hud.draw_pill(
                 view,
@@ -586,7 +725,7 @@ def draw_view(frame: np.ndarray, result: FrameResult, demo: Demo, fps: float) ->
                 pad_y=6,
                 bold=True,
             )
-    else:
+    elif not demo.enrolling:
         hud.draw_pill(
             view,
             "no face",
@@ -598,6 +737,36 @@ def draw_view(frame: np.ndarray, result: FrameResult, demo: Demo, fps: float) ->
             scale=0.55,
             thickness=1,
         )
+
+    # Top translucent guided-enrolment banner (matching eigenfaces-capture)
+    if demo.enrolling:
+        got, total = demo.enrol_progress
+        top_h = 56
+        hud.blend_rect(view, 0, 0, fw, top_h, hud.BG, alpha=0.84)
+        cv2.line(view, (0, top_h), (fw, top_h), hud.BORDER, 1)
+        step_text = f"STEP {demo.enrol_step_index + 1}/{len(ENROL_STEPS)}"
+        spw, _ = hud.draw_pill(
+            view,
+            step_text,
+            (12, 10),
+            fill=hud.CARD,
+            text_color=hud.AMBER,
+            border_color=hud.AMBER,
+            scale=0.44,
+            thickness=1,
+            pad_x=8,
+            pad_y=5,
+        )
+        counter = f"{got}/{total}"
+        cw, _ = hud.text_size(counter, 0.54, 1, bold=True)
+        hud.draw_text(view, counter, (fw - cw - 14, 29), hud.TEXT, 0.54, 1, bold=True)
+        instr = demo.enrol_instruction
+        avail_w = fw - (22 + spw) - cw - 28
+        instr_scale = 0.54
+        while instr_scale > 0.34 and hud.text_size(instr, instr_scale, 1, bold=True)[0] > avail_w:
+            instr_scale -= 0.04
+        hud.draw_text(view, instr, (22 + spw, 29), hud.WHITE, instr_scale, 1, bold=True)
+        hud.draw_progress(view, 12, top_h - 12, fw - 24, 6, got / max(total, 1), hud.AMBER)
 
     # Bottom translucent HUD strip
     bar_h = 40
@@ -626,19 +795,22 @@ def draw_view(frame: np.ndarray, result: FrameResult, demo: Demo, fps: float) ->
     right_min_x = fps_x + fps_w + 16
 
     if demo.enrolling:
-        got, total = demo.enrol_progress
-        enrol_msg = f"Move head slowly ({got}/{total})"
-        mw, _ = hud.text_size(enrol_msg, 0.42, 1)
-        prog_w = min(max(140, mw), max(80, fw - right_min_x - 14))
-        prog_x = fw - prog_w - 14
-        hud.draw_progress(view, prog_x, bar_y + 24, prog_w, 8, got / max(total, 1), hud.AMBER)
-        hud.draw_text(
+        st = demo.enrol_status or "Get ready"
+        st_color = _enrol_status_color(st)
+        sw, _ = hud.text_size(st, 0.44, 1)
+        pill_w = sw + 14 + 16
+        hud.draw_pill(
             view,
-            enrol_msg,
-            (max(right_min_x, fw - mw - 14), bar_y + 18),
-            hud.AMBER,
-            0.42,
-            1,
+            st,
+            (max(right_min_x, fw - pill_w - 10), bar_y + 8),
+            fill=hud.CARD,
+            text_color=hud.WHITE,
+            border_color=st_color,
+            dot_color=st_color,
+            scale=0.44,
+            thickness=1,
+            pad_x=8,
+            pad_y=5,
         )
     elif result.guide:
         first = demo.people[0] if demo.people else "person 1"
@@ -773,11 +945,14 @@ def draw_panel(result: FrameResult, demo: Demo, height: int) -> np.ndarray:
     )
     if demo.enrolling:
         got, total = demo.enrol_progress
-        map_info = f"{got}/{total} crops"
+        map_info = f"step {demo.enrol_step_index + 1}/{len(ENROL_STEPS)}  ({got}/{total})"
     elif result.guide:
         map_info = "guide box"
     elif not np.isnan(result.eps_map):
-        map_info = f"map eps {result.eps_map:.2f}/{demo.face_map.threshold:.1f}"
+        if getattr(demo.face_map, "room", None) is not None:
+            map_info = f"map {result.eps_map:.1f}/{demo.face_map.threshold:.1f}"
+        else:
+            map_info = f"map eps {result.eps_map:.2f}/{demo.face_map.threshold:.1f}"
     elif pred is not None:
         map_info = f"nearest: {pred.nearest}"
     else:
@@ -790,12 +965,13 @@ def draw_panel(result: FrameResult, demo: Demo, height: int) -> np.ndarray:
 
     if demo.enrolling:
         got, total = demo.enrol_progress
-        hud.draw_text(panel, f"Collecting crops: {got} / {total}", (bar_x, y + 6), hud.AMBER,
-                      0.46, 1)
+        st_color = _enrol_status_color(demo.enrol_status)
+        hud.draw_text(panel, _clip_text(demo.enrol_instruction, 46), (bar_x, y + 6), hud.TEXT,
+                      0.44, 1)
         hud.draw_progress(panel, bar_x, y + 16, bar_w, 12, got / max(total, 1), hud.AMBER)
-        if y + 48 <= card2_bot:
-            hud.draw_text(panel, "Move head slowly: left, right, up, down", (bar_x, y + 46),
-                          hud.MUTED, 0.42, 1)
+        if y + 46 <= card2_bot:
+            hud.draw_text(panel, _clip_text(demo.enrol_status, 48), (bar_x, y + 44), st_color,
+                          0.42, 1)
     elif rec is None:
         hud.draw_text(panel, "Nobody enrolled yet.", (bar_x, y + 10), hud.TEXT, 0.46, 1)
         if y + 36 <= card2_bot:
@@ -868,7 +1044,8 @@ def draw_panel(result: FrameResult, demo: Demo, height: int) -> np.ndarray:
         # Subtle model summary footer inside Card 2 when vertical room permits (e.g. 720p)
         if card2_bot - y >= 26 and rec.model is not None:
             win_lbl = "window on" if demo.use_window else "window off"
-            meta = f"M' = {rec.model.n_components} eigenfaces  |  {rec.metric}  |  {win_lbl}"
+            room_lbl = " | room" if getattr(demo.face_map, "room", None) is not None else ""
+            meta = f"M' = {rec.model.n_components} | {rec.metric} | {win_lbl}{room_lbl}"
             hud.draw_text(panel, meta, (bar_x, card2_bot - 10), hud.MUTED, 0.38, 1)
 
     return panel
@@ -992,9 +1169,17 @@ def enrol_from_photos(demo: Demo) -> None:
     roles = read_roles(config.TEAM_DIR)
     for name in roles["enrolled"]:
         folder = config.TEAM_DIR / name
-        crops = load_person_photos(folder, demo.yunet)[0] if folder.is_dir() else np.empty(0)
+        crops, paths = (
+            load_person_photos(folder, demo.yunet) if folder.is_dir() else (np.empty(0), [])
+        )
         if len(crops):
-            demo.add_person(name, crops)
+            room_batches = []
+            for path in paths:
+                frame = read_image(path)
+                faces = demo.yunet.detect(frame)
+                if faces:
+                    room_batches.append(demo.room_of(frame, faces[0].box))
+            demo.add_person(name, crops, room_batches)
         else:
             print(f"no photos with a face for {name} in {folder}", flush=True)
     demo.rebuild()

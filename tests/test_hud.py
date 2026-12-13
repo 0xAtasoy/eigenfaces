@@ -25,13 +25,17 @@ def _fake_demo(enrolling: str | None = None, enrolled: bool = True, use_face_map
     )
     return SimpleNamespace(
         enrolling=enrolling,
-        enrol_progress=(14, 30) if enrolling else (0, 30),
+        enrol_count=14 if enrolling else 0,
+        enrol_step_index=3 if enrolling else 0,
+        enrol_instruction="Look a bit UP" if enrolling else "",
+        enrol_status="Capturing" if enrolling else "",
+        enrol_progress=(14, 40) if enrolling else (0, 40),
         use_face_map=use_face_map,
         use_window=True,
         people=["ozan", "levent"],
-        enrolled={"ozan": np.zeros((30, 112, 92))} if enrolled else {},
+        enrolled={"ozan": np.zeros((40, 112, 92))} if enrolled else {},
         recognizer=rec,
-        face_map=SimpleNamespace(threshold=10.8),
+        face_map=SimpleNamespace(threshold=10.8, room=None),
     )
 
 
