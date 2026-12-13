@@ -479,6 +479,12 @@ class FaceMapDetector:
         self._kernels: np.ndarray = np.concatenate(
             [model.mean[None], model.components.T, self._gx[None]]
         ).reshape(-1, h, w)
+        self._kernels_flip_f32: np.ndarray = np.ascontiguousarray(
+            self._kernels[..., ::-1, ::-1], dtype=np.float32
+        )
+        self._gate_kernels_flip_f32: np.ndarray = np.ascontiguousarray(
+            np.stack([model.mean, self._gx]).reshape(2, h, w)[..., ::-1, ::-1], dtype=np.float32
+        )
 
     def score_rows(self, rows: np.ndarray) -> np.ndarray:
         """Return the detector score for standardised ``(n, h * w)`` windows.
@@ -554,10 +560,9 @@ class FaceMapDetector:
             prior = np.ascontiguousarray(prior, dtype=np.float64)
             if prior.shape != frame.shape:
                 raise ValueError(f"prior has shape {prior.shape}, frame {frame.shape}")
-            box, score = self._search(frame, prior, near)
-            if box is not None and score <= self.threshold:
-                return box, score
-        return self._search(frame, None, near)
+            if float(prior.max()) < self.min_prior_share:
+                prior = None
+        return self._search(frame, prior, near)
 
     def detect(
         self,
@@ -578,43 +583,86 @@ class FaceMapDetector:
         return tuple(frame_height * r for r in self.height_ratios)
 
     def _score_map(self, small: np.ndarray) -> np.ndarray:
-        """Return the score map for one resized frame (smaller = more face-like)."""
+        """Return the score map for one resized frame (smaller = more face-like).
+
+        When ``min_mean_corr`` is enabled, a two-stage pass is used: stage 1 correlates only the
+        2 gate kernels (``Ψ̃`` and horizontal ramp ``g_x``) via FFT; stage 2 evaluates exact
+        DFFS + DIFS (and optional room space) only on the surviving candidate windows via NumPy
+        matrix multiplication, avoiding wasted FFTs on rejected background pixels.
+        """
+        h, w = self.window
+        n = h * w
+        small64 = np.asarray(small, dtype=np.float64)
+        mean = box_sum(small64, self.window) / n
+        var = box_sum(small64**2, self.window) / n - mean**2
+        std = np.sqrt(np.maximum(var, 0.0))
+        flat = std < self.min_std
+        if np.all(flat):
+            return np.full(std.shape, np.inf)
+        s = np.where(flat, 1.0, std)
+
         if self.difs_weight <= 0.0 and self.min_mean_corr <= -1.0:
-            score2 = face_map_normalized(small, self.model, self.window, self.min_std)
-        else:
-            h, w = self.window
-            n = h * w
-            mean = box_sum(small, self.window) / n
-            var = box_sum(small**2, self.window) / n - mean**2
-            std = np.sqrt(np.maximum(var, 0.0))
-            flat = std < self.min_std
-            s = np.where(flat, 1.0, std)
-            corr = correlate_valid(small, self._kernels)
-            i_psi, i_u, i_gx = corr[0], corr[1:-1], corr[-1]
+            score2 = face_map_normalized(small64, self.model, self.window, self.min_std)
+        elif self.min_mean_corr > -1.0 and self._psi_norm > 0.0:
+            # Stage 1: correlate only 2 kernels (mean face + horizontal ramp)
+            corr2 = fftconvolve(
+                small64.astype(np.float32)[None],
+                self._gate_kernels_flip_f32,
+                mode="valid",
+                axes=(-2, -1),
+            ).astype(np.float64)
+            i_psi, i_gx = corr2[0], corr2[1]
+            # Project out horizontal ramp g_x for side-lighting invariance while rejecting
+            # smooth wall gradients whose variance is mostly a linear ramp.
+            rem2 = np.maximum(n - (i_gx / s) ** 2, 0.0)
+            rem_share = np.sqrt(rem2 / n)
+            rem_norm = np.sqrt(np.maximum(rem2, 1e-12))
+            mean_corr = ((i_psi - self._psi_gx * i_gx) / s) / (rem_norm * self._psi_norm)
+            flat = (
+                flat
+                | (std * rem_share < self.min_std)
+                | (rem_share < 0.45)
+                | (mean_corr < self.min_mean_corr)
+            )
+            valid_ys, valid_xs = np.nonzero(~flat)
+            if len(valid_ys) == 0:
+                return np.full(std.shape, np.inf)
+            # Stage 2: exact DFFS + DIFS (+ optional room space) on surviving candidates only
+            if len(valid_ys) <= 2048:
+                views = sliding_window_view(small64, (h, w))
+                patches = views[valid_ys, valid_xs].reshape(len(valid_ys), n)
+                z = (patches - mean[valid_ys, valid_xs, None]) / std[valid_ys, valid_xs, None]
+                out = np.full(std.shape, np.inf)
+                out[valid_ys, valid_xs] = self.score_rows(z)
+                return out
+            corr = fftconvolve(
+                small64.astype(np.float32)[None],
+                self._kernels_flip_f32,
+                mode="valid",
+                axes=(-2, -1),
+            ).astype(np.float64)
+            i_u = corr[1:-1]
             weights = i_u / s - self._psi_dot_u[:, None, None]
             score2 = n - 2 * i_psi / s + self._psi2 - np.sum(weights**2, axis=0)
             score2 = np.maximum(score2, 0.0)
             if self.difs_weight > 0.0 and self.model.n_components > 0:
                 inv_lam = (self.difs_weight * self.rho) / self.model.eigenvalues
                 score2 = score2 + np.sum((weights**2) * inv_lam[:, None, None], axis=0)
-            if self.min_mean_corr > -1.0 and self._psi_norm > 0.0:
-                # Project out the horizontal ramp g_x so harsh side lighting does not reject real
-                # faces, while rejecting smooth wall gradients whose energy is mostly linear ramp.
-                rem2 = np.maximum(n - (i_gx / s) ** 2, 0.0)
-                rem_share = np.sqrt(rem2 / n)
-                rem_norm = np.sqrt(np.maximum(rem2, 1e-12))
-                mean_corr = ((i_psi - self._psi_gx * i_gx) / s) / (rem_norm * self._psi_norm)
-                flat = (
-                    flat
-                    | (std * rem_share < self.min_std)
-                    | (rem_share < 0.45)
-                    | (mean_corr < self.min_mean_corr)
-                )
+            score2[flat] = np.inf
+        else:
+            corr = correlate_valid(small64, self._kernels)
+            i_psi, i_u = corr[0], corr[1:-1]
+            weights = i_u / s - self._psi_dot_u[:, None, None]
+            score2 = n - 2 * i_psi / s + self._psi2 - np.sum(weights**2, axis=0)
+            score2 = np.maximum(score2, 0.0)
+            if self.difs_weight > 0.0 and self.model.n_components > 0:
+                inv_lam = (self.difs_weight * self.rho) / self.model.eigenvalues
+                score2 = score2 + np.sum((weights**2) * inv_lam[:, None, None], axis=0)
             score2[flat] = np.inf
 
         if self.room is None:
             return np.sqrt(score2)
-        room2 = face_map_normalized(small, self.room, self.window, self.min_std)
+        room2 = face_map_normalized(small64, self.room, self.window, self.min_std)
         return np.subtract(
             score2, room2, out=np.full_like(score2, np.inf), where=np.isfinite(score2)
         )
@@ -633,7 +681,12 @@ class FaceMapDetector:
     def _search(
         self, frame: np.ndarray, prior: np.ndarray | None, near: Box | None
     ) -> tuple[Box | None, float]:
-        """Return the best full box and its score (``(None, inf)`` if none valid)."""
+        """Return the best full box and its score in a single pass across scales.
+
+        When ``near`` is given, each scaled frame is cropped to the search neighbourhood around
+        ``near`` before scoring. When ``prior`` is given, both the prior-restricted best and the
+        unrestricted best are tracked in the same pass so falling back never recomputes FFTs.
+        """
         h, w = self.window
         height, width = frame.shape
         y0, y1, x0, x1 = self.crop_region
@@ -649,6 +702,9 @@ class FaceMapDetector:
             heights = tuple(fh for fh in heights if 0.75 * near[3] <= fh <= 1.34 * near[3])
         best_box: Box | None = None
         best_score = np.inf
+        prior_box: Box | None = None
+        prior_score = np.inf
+
         for face_height in heights:
             inner_height = face_height * height_share
             scale = h / inner_height
@@ -657,19 +713,55 @@ class FaceMapDetector:
                 continue
             small = _resize(frame, size)
             sx, sy = size[0] / width, size[1] / height  # exact per-axis factors
-            scores = self._score_map(small)
-            if prior is not None:
-                scores[self._central_prior(_resize(prior, size)) < self.min_prior_share] = np.inf
+            row_off, col_off = 0, 0
+            if near is not None:
+                nx, ny, nw, nh = near
+                max_r, max_c = small.shape[0] - h, small.shape[1] - w
+                c_lo = max(0, int(np.floor(nx * sx - cx_offset)) - 1)
+                c_hi = min(max_c, int(np.ceil((nx + nw) * sx - cx_offset)) + 1)
+                r_lo = max(0, int(np.floor(ny * sy - cy_offset)) - 1)
+                r_hi = min(max_r, int(np.ceil((ny + nh) * sy - cy_offset)) + 1)
+                if r_lo > r_hi or c_lo > c_hi:
+                    continue
+                row_off, col_off = r_lo, c_lo
+                small_roi = small[r_lo : r_hi + h, c_lo : c_hi + w]
+            else:
+                small_roi = small
+
+            scores = self._score_map(small_roi)
             if near is not None:
                 ys, xs = np.indices(scores.shape)
                 nx, ny, nw, nh = near
-                off_x = np.abs((xs + cx_offset) / sx - (nx + nw / 2)) > nw / 2
-                off_y = np.abs((ys + cy_offset) / sy - (ny + nh / 2)) > nh / 2
+                off_x = np.abs((xs + col_off + cx_offset) / sx - (nx + nw / 2)) > nw / 2
+                off_y = np.abs((ys + row_off + cy_offset) / sy - (ny + nh / 2)) > nh / 2
                 scores[off_x | off_y] = np.inf
+
+            if prior is not None:
+                p_small = _resize(prior, size)
+                if near is not None:
+                    p_small = p_small[
+                        row_off : row_off + small_roi.shape[0],
+                        col_off : col_off + small_roi.shape[1],
+                    ]
+                p_scores = np.where(
+                    self._central_prior(p_small) >= self.min_prior_share, scores, np.inf
+                )
+                pr, pc = best_location(p_scores)
+                if p_scores[pr, pc] < prior_score:
+                    prior_score = float(p_scores[pr, pc])
+                    prior_box = self._to_full_box(
+                        (pc + col_off) / sx, (pr + row_off) / sy, w / sx, h / sy
+                    )
+
             row, col = best_location(scores)
             if scores[row, col] < best_score:
                 best_score = float(scores[row, col])
-                best_box = self._to_full_box(col / sx, row / sy, w / sx, h / sy)
+                best_box = self._to_full_box(
+                    (col + col_off) / sx, (row + row_off) / sy, w / sx, h / sy
+                )
+
+        if prior is not None and prior_box is not None and prior_score <= self.threshold:
+            return prior_box, prior_score
         return best_box, best_score
 
     def _central_prior(self, prior: np.ndarray) -> np.ndarray:
