@@ -1,361 +1,324 @@
-# Eigenfaces (Turk & Pentland, 1991) — INF605 Group 17
+<div align="center">
 
-Our own Python implementation of M. Turk and A. Pentland, "Eigenfaces for Recognition",
-*Journal of Cognitive Neuroscience* 3(1), 71–86, 1991: PCA with the paper's small-matrix trick,
-face recognition by minimum distance in face space, and face detection by distance from face
-space (the face map). The project has four parts:
+# Eigenfaces
 
-- `notebooks/eigenfaces.ipynb` — the method step by step, results of the paper reproduced,
-  Improved Eigenfaces, comparisons, experiments on our own photos and a summary;
-- `eigenfaces-demo` — a live webcam demo that enrols people, recognises them and rejects
-  strangers;
-- `eigenfaces-capture` — the tool we took our own photos with;
-- `src/eigenfaces/` — the code imported by all of them, with unit tests in `tests/`.
+**From-Scratch NumPy Implementation of Turk & Pentland (1991), Empirical Extensions, and Real-Time Webcam Recognition System**
 
-## Brief requirements
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-222222?style=flat-square)](https://www.python.org/)
+[![Core: Pure NumPy](https://img.shields.io/badge/Core-Pure%20NumPy-222222?style=flat-square)](#architecture--library-boundary)
+[![Tests: 64 passing](https://img.shields.io/badge/Tests-64%20passing-2e7d32?style=flat-square)](#verification)
+[![FaceMap: 40+ FPS](https://img.shields.io/badge/FaceMap-40%2B%20FPS-222222?style=flat-square)](#live-webcam-system)
+[![License: MIT](https://img.shields.io/badge/License-MIT-222222?style=flat-square)](LICENSE)
 
-| Brief requirement | Where |
-|---|---|
-| 1. Our implementation of the method, step by step, with short explanations | Notebook **Section 1** (mean face, small-matrix trick, eigenfaces, projection, recognition, distance from face space, face map); code in `src/eigenfaces/eigenfaces.py`, `recognition.py`, `face_map.py` |
-| 2. At least one result from the paper, reproduced | Notebook **Section 2** (Experiment 1: lighting, orientation, size; Experiment 2: threshold; Figure 4) |
-| 3. Experiments on our own images, including the main parameters | Notebook **Sections 4–5** (Improved Eigenfaces, including the paper's Gaussian window in 4.6; our photos: $M'$, threshold, ablation, enrolment images, image size, our detector) |
-| 4. Comparison with the library function `sklearn.decomposition.PCA` | Notebook **Section 3** (plus Fisherfaces, LBPH and optional ArcFace in 4.5) |
-| Notebook runs from top to bottom | `uv run python scripts/run_notebook.py` (also without a camera and without our photos) |
-| `requirements.txt` | in the repository root (exported from `uv.lock`) |
-| Test images | AT&T faces in `data/att_faces/`; our photos via Google Drive (see *Data*) |
-| Live demo | `uv run eigenfaces-demo` (see *Live demo*) |
+[Technical Report (PDF)](report/INF605_Group17_Final_Report.pdf) · [Jupyter Notebook](notebooks/eigenfaces.ipynb) · [Quick Start](#quick-start) · [Live System](#live-webcam-system) · [AI Disclosure](PROMPTS.md)
 
-## Setup
+<br>
 
-The project uses Python 3.12 and [uv](https://docs.astral.sh/uv/), which installs the right
-Python version and the exact package versions from `uv.lock`.
+<img src="docs/assets/demo.gif" alt="Eigenfaces live demo: known recognition, unknown rejection, pure-NumPy FaceMap detector with room eigenspace, and empty-wall rejection" width="820">
 
-1. Install uv (once per machine):
+<sub>Real-time execution of <code>eigenfaces-demo</code> on held-out AT&amp;T probes (zero personal biometric data): enrolled recognition (<code>alice</code>, <code>bob</code>), unseen stranger rejection (<code>Unknown</code>), live switch to our pure-NumPy inner-face <code>FaceMapDetector</code> with room eigenspace, and zero empty-wall false positives.</sub>
 
-   - **Windows** (PowerShell):
-     `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
-   - **macOS / Linux**: `curl -LsSf https://astral.sh/uv/install.sh | sh`
-     (or `brew install uv` on macOS)
+</div>
 
-2. In the repository folder, create the environment (`.venv/`):
+<br>
 
-   ```
-   uv sync
-   ```
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/demo_hud_known.png" alt="Case 1: Known person recognised in emerald green" width="100%"><br>
+      <sub><b>Case 1 — Known Person:</b> <code>ε_k = 0.086 &lt; 0.197</code>, <code>DFFS = 29.6 &lt; 39.2</code></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/demo_hud_unknown.png" alt="Case 2: Unknown stranger rejected in coral red" width="100%"><br>
+      <sub><b>Case 2 — Unknown Stranger:</b> <code>ε_k = 0.412 ≥ 0.197</code>, <code>DFFS = 23.3 &lt; 39.2</code></sub>
+    </td>
+  </tr>
+</table>
 
-3. Check that everything works:
+---
 
-   ```
-   uv run pytest
-   uv run python scripts/run_notebook.py
-   ```
+## Overview
 
-**Without uv (pip).** Create a Python 3.12 virtual environment and install the pinned packages
-and the project:
+This repository is a complete, reproducible from-scratch Python implementation and empirical study of M. Turk and A. Pentland's classic paper *"Eigenfaces for Recognition"* (*Journal of Cognitive Neuroscience*, 1991). Every core algorithmic step—PCA via the small-matrix trick, projection, reconstruction, distance from face space (DFFS), threshold calibration, cross-validation, visible-pixel occlusion recovery, and FFT face-map detection—is implemented directly in **NumPy** (with SciPy used solely for general 2-D FFT convolution). Third-party ML libraries (`scikit-learn`, `scikit-image`, `onnxruntime`) are strictly isolated to verification and baseline comparisons.
 
-- Windows: `py -3.12 -m venv .venv`, then `.venv\Scripts\activate`
-- macOS / Linux: `python3.12 -m venv .venv`, then `source .venv/bin/activate`
+### Engineering Highlights
 
+- **Machine-Precision PCA, 5.6× Faster:** Our small-matrix Gram solver (`L = A^T A`) agrees with `sklearn.decomposition.PCA` to `max |Δ|ω|| = 2.4 × 10⁻¹³` with **100% identical decisions (120/120)** while fitting in **43.3 ms** vs. 241.4 ms (full SVD) and 143.4 ms (randomized SVD).
+- **1991 Paper Eq. 15 Erratum Verified & Corrected:** Exposes and experimentally verifies two printing errors in Turk & Pentland's Eq. 15 (a `+` sign instead of `−` and a missing square on projected weights), then derives an integral-image window-normalised face map lifting natural-scene detection from **57% → 86%**.
+- **Principled Recognition & Occlusion Extensions:** 7-fold cross-validation with the one-standard-error rule (`94.2% → 98.3%` AT&T test accuracy), honest out-of-sample open-set calibration (`56.5% → 75.5%` DIR @ 1% FAR), visible-pixel least-squares projection for eye-band occlusion (**`28.3% → 95.8%`**), and aligned Gaussian windowing (**`+24.8 pp`** under background replacement).
+- **Real-Time Webcam System (40+ FPS Pure-NumPy FaceMap):** Guided 40-crop live enrolment, shared zero-dependency OpenCV HUD (`src/eigenfaces/hud.py`), weighted pre-window standardisation + flat-crop rejection eliminating blank-wall false alarms, and a two-stage FFT + sparse BLAS + room-eigenspace detector running at **40.9–44.8 FPS** (`6.5×–24.7×` speedup) with **0/21** empty-wall false positives.
+
+---
+
+## Key Results
+
+| Experiment / Benchmark | Paper Baseline | Ours (Improved) | Notes |
+|---|---:|---:|---|
+| Small-matrix trick vs. direct eigendecomposition ($D=644, M=200$) | 68.9 ms | **8.1 ms (8.5×)** | `max |Δλ/λ| = 6.4 × 10⁻¹⁴` |
+| Verification vs. `sklearn.decomposition.PCA` ($M=280, M'=40$) | 241.4 ms (full SVD) | **43.3 ms (5.6×)** | `max |Δ|ω|| = 2.4 × 10⁻¹³`, 100% match |
+| AT&T closed-set test accuracy (40 people, 7/3 split) | 94.2% | **98.3%** | Cosine 1-NN, $M'=30$, 0.2 ms/query |
+| AT&T open-set DIR @ 1% target FAR (10 person splits) | 56.5% | **75.5%** | Calibrated & evaluated on disjoint strangers |
+| Eye-band occlusion recovery (rows 38–59 masked) | 28.3% | **95.8%** | Visible-pixel least-squares projection |
+| Face-map detection on 100 natural scenes (5 backgrounds) | 57.0% (printed) | **86.0%** | Corrected Eq. 15 (62%) → window-normalised |
+| Gaussian window $\sigma=(40,30)$ under new background | 35.4% / 64.7% | **76.4% / 89.4%** | `+41.0 pp` (paper rule), `+24.8 pp` (ours) |
+| Own webcam photos (`data/team`, 190 aligned crops) | 3.8% DIR | **100.0% Acc / 96.2% DIR** | Unseen team member held out as stranger |
+| Live `FaceMapDetector` (640×480, room eigenspace on) | 6.9 FPS (145.5 ms) | **44.8 FPS (22.3 ms)** | 22.2 FPS full scan, **0/21** empty-wall FP |
+
+---
+
+## Visual Results
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/eigenfaces.png" alt="First eight eigenfaces and cumulative explained variance" width="100%"><br>
+      <sub><b>Eigenfaces &amp; Variance (AT&amp;T):</b> 6 components capture 50% of variance; 111 capture 90%.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/face_map_erratum.png" alt="Eq. 15 corrected vs printed face map on coffee scene" width="100%"><br>
+      <sub><b>Eq. 15 Erratum Proof:</b> Corrected map matches Eq. 9 to <code>7.1 × 10⁻¹²</code>; printed Eq. 15 diverges by up to 698.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/occlusion_recovery.png" alt="Eye-band occlusion reconstruction via visible-pixel projection" width="100%"><br>
+      <sub><b>Occlusion Recovery:</b> Visible-pixel projection reconstructs masked eyes and lifts accuracy from 28.3% to 95.8%.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/open_set_det.png" alt="Open-set DET curves over 10 person splits" width="100%"><br>
+      <sub><b>Open-Set DET Curves:</b> +19.0 pp DIR gain over the paper's rule at 1% target FAR.</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/assets/method_comparison.png" alt="AT&T benchmark heatmap comparing Eigenfaces, Fisherfaces, and LBPH" width="760"><br>
+  <sub><b>Method Comparison on AT&amp;T:</b> Improved Eigenfaces achieves the highest closed-set accuracy (98.3%) and lowest latency (0.2 ms/query), while Fisherfaces and LBPH generalize better under strong illumination gradients and occlusion.</sub>
+</p>
+
+---
+
+## Quick Start
+
+Requires Python 3.12 and [uv](https://docs.astral.sh/uv/) (recommended; exact pinned dependencies from `uv.lock`).
+
+```bash
+# 1. Clone and create the virtual environment
+git clone https://github.com/0xAtasoy/eigenfaces.git
+cd eigenfaces
+uv sync
+
+# 2. Run the full test suite and execute the notebook end-to-end (no camera needed)
+uv run pytest
+uv run python scripts/run_notebook.py
+
+# 3. Launch the live webcam demo
+uv run eigenfaces-demo --people alice bob
 ```
+
+<details>
+<summary><strong>Alternative setup without uv (pip) &amp; JupyterLab</strong></summary>
+
+```bash
+# Windows: py -3.12 -m venv .venv && .venv\Scripts\activate
+# macOS / Linux: python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 pip install -e .
+
+# Run notebook interactively in JupyterLab
+uv run jupyter lab notebooks/eigenfaces.ipynb
 ```
 
-The commands below then work without the `uv run` prefix.
+For optional ArcFace baseline comparison in Notebook Section 4.5, run `uv sync --extra arcface` and set `RUN_ARCFACE = True` in cell 1.
 
-## Live demo
+</details>
 
+---
+
+## Live Webcam System
+
+```text
+Camera Frame ─► Face Locator (YuNet helper or D: Pure-NumPy FaceMap)
+             ─► 5-Landmark Similarity Alignment (112×92 greyscale)
+             ─► Weighted Pre-Window Standardisation + Flat-Crop Rejection
+             ─► Centred Gaussian Window σ=(40,30) ─► Project onto M'=30 Eigenfaces
+             ─► Cosine 1-NN + (θ_class, θ_face) 4-Case Decision + 7-Frame Majority Vote
 ```
-uv run eigenfaces-demo --people <member1> <member2>
-```
 
-The window shows the camera picture with a corner-bracket face box, translucent label pill —
-**green** for a known person, **red** "Unknown", **grey** "Not a face", **amber** while
-enrolling — and bottom HUD bar (active detector, FPS, enrolment progress), next to a dark-slate
-side dashboard with the input crop, its reconstruction from face space, live gauge bars for class
-distance ($\varepsilon_k$ vs $\theta_\text{class}$) and distance from face space (DFFS vs
-$\theta_\text{face}$), per-person distance bars, the face-map $\varepsilon$, enrolled people and
-shortcut chips. The reconstruction shows the crop as the model sees it: after the Gaussian window
-and weighted standardisation. When no face is found, the camera view shows a **no face** pill
-(top left).
-
-**Pipeline for every frame.** Locate the face (YuNet or our face map) → align it to a 112 × 92
-grey crop → weighted-standardise it and multiply by the paper's **Gaussian window**
-$\sigma = (40, 30)$ pixels, centred on the face ("eliminating the background"; notebook 4.6) →
-project it into face space → nearest enrolled crop (cosine distance) → the two thresholds.
+### Interactive Controls
 
 | Key | Action |
 |---|---|
-| **1 – 9** | enrol the person with that number (names from `--people`): follow the yellow instructions until 40 crops are collected (about 30 s) |
-| **D** | switch the face locator: YuNet (helper) ↔ our face-map detector |
-| **R** | reset: forget every enrolled person |
-| **[** / **]** | $\theta_\text{face}$ × 0.9 / × 1.1 |
-| **P** | screenshot to `results/demo_<time>.png` (git-ignored: it shows faces) |
-| **Q** / **ESC** | quit |
+| `1` – `9` | Guided 40-crop live enrolment (10 pose/expression instructions × 4 crops + room background sampling) |
+| `D` | Toggle face locator: **YuNet (helper)** ↔ **FaceMapDetector (our pure-NumPy + FFT detector)** |
+| `R` | Reset enrolled people and room eigenspace |
+| `[` / `]` | Tighten / loosen $\theta_\text{face}$ (`× 0.9` / `× 1.1`) |
+| `theta x1000` | Live trackbar adjusting $\theta_\text{class}$ in real time |
+| `P` / `Q` | Save screenshot (`results/`, git-ignored) / Quit |
 
-**Guided enrolment.** The demo gives 10 instructions and keeps 4 crops for each: straight, left,
-right, up, down, smile, closer, further, glasses off, straight again. After a new instruction it
-waits 1.5 s (4 s for the glasses), then keeps a crop every 0.4 s; it pauses while no face is found
-or the face runs off the picture. Keep your glasses on until the glasses step, so that you are
-enrolled with and without them; without glasses just look straight. With our face-map detector
-the face has to stay in the guide box, so "closer" and "further" become "straight".
+### Pure-NumPy `FaceMapDetector` Real-Time Optimization
 
-The trackbar **theta x1000** shows the calibrated $\theta_\text{class}$ and lets you move it
-by hand.
+Running 17 face FFTs + 21 room FFTs per scale initially bottlenecked the detector at 6.9 FPS. Splitting `_score_map` into a **2-kernel FFT candidate gate** ($\tilde{\Psi}$, horizontal lighting ramp $g_x$) followed by exact `float64` BLAS scoring on surviving candidates (`≤ 2048` windows), tight tracking-ROI cropping, and single-pass prior+fallback scoring produces numerically identical scores at 40+ FPS:
 
-Options: `--from-photos` enrols the "enrolled" members of `data/team/roles.json` from their
-photos; `--camera N` picks a camera; `--video FILE` reads a video instead of a camera;
-`--no-mirror` (only for a video that is already mirrored); `--components 30` ($M'$);
-`--far 0.01` (target false accept rate); `--face-map` starts with our detector; `--no-window`
-switches the Gaussian window off; `--headless` and `--max-frames N` run without a window and print
-one line per frame (used by the tests); `--log FILE` writes the same lines to a file (utf-8), also
-in the live window, so that a live test can be evaluated afterwards:
+| Live Scenario (640×480 / 640×360) | Unoptimised (Room On) | Pre-Room Baseline | Optimised (Room On) | Wall FP / Hits |
+|---|---:|---:|---:|---:|
+| Side-lit dark room (tracking) | 6.9 FPS (145.5 ms) | 13.6 FPS (73.4 ms) | **44.8 FPS (22.3 ms)** | 21/21 hits |
+| Normal lighting (tracking) | 9.7 FPS (103.5 ms) | 17.4 FPS (57.6 ms) | **40.9 FPS (24.4 ms)** | 21/21 hits |
+| Empty shaded wall (full scan) | 0.9 FPS (1086.8 ms) | 1.9 FPS (522.4 ms) | **22.2 FPS (45.0 ms)** | **0/21 false pos.** |
 
-```
-frame   12: levent  d=0.036 dffs=23.9 theta=0.190 levent=0.036 ozan=0.311
-frame   13: no face
-```
+---
 
-(label, distance to the nearest enrolled crop, distance from face space, $\theta_\text{class}$ and
-the distance to each enrolled person). To compare with and without the window:
+## Architecture & Library Boundary
 
-```
-uv run eigenfaces-demo --people <member1> <member2> --no-window
-```
-
-**How the thresholds are set.** After every enrolment the demo rebuilds face space from the
-aligned AT&T faces plus the enrolled crops (Improved Eigenfaces: aligned crops multiplied by the
-paper's Gaussian window, standardised, cosine distance, 1-NN, $M' = 30$). The window lowers the
-accuracy on raw, uncentred images but costs nothing on aligned crops and helps strongly when the
-background changes (notebook 4.6), so the demo uses it only on its aligned crops.
-
-- $\theta_\text{class}$ accepts at most 1 % (`--far`) of the strangers it knows: the AT&T faces and
-  the enrolled members mistaken for each other. Because the AT&T faces come from another camera
-  and are far away, the threshold is pulled towards the distances of the enrolled members to
-  their own other crops. Both thresholds are printed in the terminal. On our photos this
-  calibration is still too loose for a stranger in the same room (notebook 5.2): use the
-  trackbar to tighten it.
-- $\theta_\text{face}$ is 1.45 × the larger 99th percentile of the distance from face space over
-  the enrolled crops and the background AT&T faces.
-
-**Our face-map detector.** Our face-map detector (key **D**) slides a tight 24 × 22 inner-face
-window (eyes, nose, mouth — excluding hair, walls and shoulders) over the frame at 10 face sizes
-scaled proportionally to the frame height. It scores every window in one FFT pass using the
-window-normalised distance from face space (DFFS) plus the Mahalanobis distance *in* face space
-(DIFS) with a positive mean-face correlation gate, and rejects windows above a threshold
-calibrated from the training faces (so an empty white wall reports **no face**). Before anybody
-is enrolled (and while enrolling) it shows a **guide box**: put the face in the box with the eyes
-on the line and press 1. Afterwards it tracks the face near the previous box and searches the
-whole frame every 15 frames, preferring moving regions (as the paper does). YuNet remains the
-default because it also provides 5 landmarks for alignment and is faster and more reliable on
-still photos (notebook 5.5).
-
-**The room space (our extension, not in the paper).** Distance from face space alone often prefers
-a piece of wall or furniture to the real face. While enrolling, the demo therefore also cuts
-random windows *beside* the face out of the same frames and builds a second eigenspace from them,
-the space of the room. The detector then looks for the smallest $\varepsilon^2 -
-\varepsilon_\text{room}^2$ (near face space **and** far from the room space) and reports
-**no face** if it is above a threshold halfway between the enrolled faces and the most face-like
-room windows. So enrol in the room where the demo runs, with nobody else in the picture; after
-moving to another room press **R** and enrol again. `--from-photos` learns the room of the
-photos, not the one in front of the camera.
-
-**Class script.**
-
-1. `uv run eigenfaces-demo --people <member1> <member2>` on the instructor's camera.
-2. Member 1 presses **1** and follows the instructions until the enrolment is done; then member 2
-   presses **2**. Both are recognised (green).
-3. The third member, never enrolled, steps in front of the camera: **Unknown** (red). With
-   nobody in the picture the view says **no face**.
-4. Key **D**: the same with our face-map detector.
-
-**Camera troubleshooting.** The demo (and the capture tool) try the cameras 0–3 with the
-back-ends of the operating system and keep the first one that delivers a real picture. If none
-works, they stop with a hint:
-
-- **Windows**: Settings → Privacy & security → Camera: turn on *Camera access* and *Let desktop
-  apps access your camera*. Close Teams, Zoom or browser tabs that use the camera, and open a
-  privacy shutter. Try `--camera 1` for an external camera.
-- **macOS**: System Settings → Privacy & Security → Camera: allow the app you start the demo
-  from (Terminal, iTerm, VS Code), then quit and restart that app.
-- **Linux**: check `ls /dev/video*` and that your user is in the `video` group
-  (`sudo usermod -aG video $USER`, then log out and in again).
-
-**Without a camera** use a recorded video: `uv run eigenfaces-demo --video clip.mp4`. Frames are
-mirrored like the camera picture (the enrolment photos are mirrored too); add `--no-mirror` only
-for a video that is already mirrored.
-
-## Notebook
-
-- **JupyterLab**: `uv run jupyter lab notebooks/eigenfaces.ipynb`
-- **VS Code**: open `notebooks/eigenfaces.ipynb` and choose the kernel of `.venv`
-  (*Select Kernel → Python Environments → .venv*); run `uv sync` first.
-- **From the command line**: `uv run python scripts/run_notebook.py` runs it from top to bottom
-  and writes `notebooks/eigenfaces.executed.ipynb` with all outputs. Figures go to
-  `results/figures/`, tables to `results/tables/`.
-
-The notebook needs no camera. Section 5 (our photos) runs only if `data/team/` holds at least two
-enrolled and one unknown member; otherwise it says what is missing and is skipped.
-**ArcFace** (optional comparison in 4.5) is off by default: `uv sync --extra arcface` and set
-`RUN_ARCFACE = True` in the first code cell; it downloads its model once into `models/`.
-
-## Data
-
-- **AT&T Database of Faces** (40 people × 10 grey images, 112 × 92 px) in
-  `data/att_faces/s1 … s40/`. If the folder is empty, download the dataset from
-  <https://www.kaggle.com/datasets/kasikrit/att-database-of-faces> and copy `s1/` … `s40/` into
-  `data/att_faces/` so that `data/att_faces/s1/1.pgm` exists.
-  Credit: AT&T Laboratories Cambridge,
-  <https://www.cl.cam.ac.uk/research/dtg/attarchive/facedatabase.html>.
-- **Our own photos** in `data/team/<name>/*.jpg` with `data/team/roles.json`. They are
-  biometric data and are never committed: download the zip from our Google Drive folder and
-  unzip it into `data/team/`. See *Team photos* below.
-- **YuNet face detector** (MIT licence, from the
-  [OpenCV model zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet))
-  in `models/face_detection_yunet_2023mar.onnx`.
-- The aligned AT&T faces are cached in `results/cache/att_aligned.npz` (rebuilt automatically).
-
-## Team photos
-
-Every member takes their own photos with the capture tool (a webcam is needed; the tool finds
-it on Windows, macOS and Linux):
-
-```
-uv run eigenfaces-capture --name "Your Name"
+```text
+eigenfaces/
+├── notebooks/eigenfaces.ipynb       # End-to-end analysis & experiments (Sections 1–7)
+├── report/
+│   └── INF605_Group17_Final_Report.pdf  # Full 11-page technical report
+├── src/eigenfaces/
+│   ├── eigenfaces.py                # [NumPy] Mean face, small-matrix PCA, projection, DFFS, visible-pixel LS
+│   ├── recognition.py               # [NumPy] Cosine/Euclidean 1-NN & centroid, 4 cases, FAR calibration, Gaussian window
+│   ├── face_map.py                  # [NumPy + fftconvolve] Eq. 15 corrected/normalised maps, FaceMapDetector, room space
+│   ├── evaluation.py                # [NumPy] Stratified k-fold CV, one-SE rule, person splits, open-set DET
+│   ├── align.py, yunet.py           # [NumPy + OpenCV] 5-landmark similarity transform; YuNet face-location helper only
+│   ├── hud.py, camera.py            # [NumPy + OpenCV] Shared dark-slate OpenCV HUD & cross-platform camera I/O
+│   ├── demo.py, capture.py          # CLIs: eigenfaces-demo & eigenfaces-capture
+│   ├── baselines.py                 # [Comparison only] sklearn PCA, Fisherfaces (LDA), LBPH, optional ArcFace
+│   └── config.py, data.py, transforms.py, viz.py
+├── scripts/
+│   ├── run_notebook.py              # Headless top-to-bottom notebook execution
+│   └── make_synthetic_session.py    # Zero-biometric AT&T synthetic video & team generator
+├── tests/                           # 64 pytest unit & headless end-to-end regression tests
+├── data/att_faces/                  # AT&T Database of Faces (400 images, committed)
+└── models/                          # YuNet ONNX locator (MIT)
 ```
 
-Look into the camera and follow the yellow instruction (straight, left, right, up, down, smile,
-closer, further, change the light, straight again). The tool saves a photo every 0.6 s while it
-sees your face, 40 photos in total (`--count`, `--interval` and `--camera N` change this). The
-small picture in the corner is the aligned crop that the method will see. SPACE pauses, Q or
-ESC quits. **Run it twice, on different days or in different light** (window, ceiling lamp,
-desk lamp): the numbering continues, and photos from a second session are what make the
-recognition experiments honest. Without a camera, `--video clip.mp4` reads a recorded video.
+---
 
-- The photos are full camera frames, saved as `data/team/<name>/<name>_001.jpg`, … (the name
-  is lower-cased, Turkish letters become ASCII: "Ozan Yiğit" → `ozan_yigit`).
-- They are **never committed**: faces are biometric data, and `data/team/` is git-ignored. We
-  share them as a zip in our Google Drive folder; unzip it into `data/team/`.
-- `data/team/roles.json` says who is enrolled (known to the system) and who plays the unknown
-  person. The unknown member is never enrolled, so we can test whether the system rejects a
-  face it does not know:
+## Verification
 
-  ```json
-  {"enrolled": ["ozan", "levent"], "unknown": ["berke"]}
+```bash
+uv run pytest                             # 64 passed (PCA equivalence, Eq. 15, CV, enrolment, room space, HUD, headless demo)
+uv run ruff check .                       # 0 lint warnings
+uv run python scripts/run_notebook.py     # Executes Sections 1–7 top-to-bottom and saves figures/tables
+```
+
+---
+
+## Technical Appendices & Course Reference
+
+<details>
+<summary><strong>INF605 Final Project Brief Checklist (Group 17)</strong></summary>
+
+| Brief Requirement | Location |
+|---|---|
+| 1. Step-by-step from-scratch implementation | Notebook **Section 1** (`eigenfaces.py`, `recognition.py`, `face_map.py`) |
+| 2. Reproduced paper results | Notebook **Section 2** (Experiment 1, Experiment 2, Figure 4, Eq. 15 erratum) |
+| 3. Own-image experiments & parameter studies | Notebook **Sections 4–5** ($M'$, $\theta_\text{class}$, ablation, enrolment count, image size, Gaussian window, FaceMap) |
+| 4. Comparison with `sklearn.decomposition.PCA` | Notebook **Section 3** (plus Fisherfaces, LBPH, optional ArcFace in Sec. 4.5) |
+| Final Report PDF (method, results, contributions, AI disclosure) | [`report/INF605_Group17_Final_Report.pdf`](report/INF605_Group17_Final_Report.pdf) |
+| Top-to-bottom executable notebook & pinned `requirements.txt` | `uv run python scripts/run_notebook.py`, [`requirements.txt`](requirements.txt) |
+| Test images & biometric privacy | AT&T in `data/att_faces/`; team webcam photos excluded from Git and shared via Google Drive |
+| Live webcam demo | `uv run eigenfaces-demo --people <member1> <member2>` |
+
+</details>
+
+<details>
+<summary><strong>Demo CLI Options, Frame Logging &amp; Calibration Details</strong></summary>
+
+```bash
+# Enrol from data/team/ photos instead of live camera
+uv run eigenfaces-demo --from-photos
+
+# Run on a recorded video and log every frame
+uv run eigenfaces-demo --people alice bob --video clip.mp4 --log run.log
+
+# Start directly with our pure-NumPy face-map detector
+uv run eigenfaces-demo --people alice bob --face-map
+
+# Compare without the Gaussian window
+uv run eigenfaces-demo --people alice bob --no-window
+```
+
+Available flags: `--people`, `--from-photos`, `--camera N`, `--video FILE`, `--no-mirror`, `--components 30`, `--far 0.01`, `--face-map`, `--no-window`, `--headless`, `--max-frames N`, `--log FILE`.
+
+- **$\theta_\text{class}$ calibration:** Calibrated at target FAR (`--far`, default 1%) on aligned AT&T strangers and inter-member impostors, pulled toward genuine enrolled intra-class distances (with a single-person safety floor).
+- **$\theta_\text{face}$ calibration:** `1.45 × max(99th percentile DFFS of enrolled crops, AT&T background)`, plus flat-crop rejection (`σ_w < s_min`).
+- **Room eigenspace:** While enrolling, non-face windows beside the face are sampled into a 20-component room subspace; `FaceMapDetector` scores `score² − ε_room²` to suppress walls and furniture. Re-enrol (`R`) when moving to a new room.
+
+</details>
+
+<details>
+<summary><strong>Data, Team Photo Capture &amp; Camera-Free Synthetic Session</strong></summary>
+
+- **AT&T Database of Faces** (40 × 10 greyscale images, 112×92): included in `data/att_faces/s1..s40` (AT&T Laboratories Cambridge).
+- **Team webcam dataset (`data/team/`):** Biometric data, git-ignored. Capture guided 40-frame sessions with:
+  ```bash
+  uv run eigenfaces-capture --name "Your Name"
+  ```
+  Run twice under different lighting; define roles in `data/team/roles.json` (`{"enrolled": ["ozan", "levent"], "unknown": ["berke"]}`).
+- **Camera-free synthetic test session (AT&T `alice`, `bob`, `carol`):**
+  ```powershell
+  # Windows PowerShell
+  $env:EIGENFACES_ROOT = "synthetic"
+  uv run python scripts/make_synthetic_session.py synthetic
+  uv run eigenfaces-demo --from-photos --video synthetic/session.avi
+  Remove-Item Env:EIGENFACES_ROOT
+  ```
+  ```bash
+  # macOS / Linux
+  EIGENFACES_ROOT=synthetic uv run python scripts/make_synthetic_session.py synthetic
+  EIGENFACES_ROOT=synthetic uv run eigenfaces-demo --from-photos --video synthetic/session.avi
   ```
 
-  Without this file every folder counts as enrolled.
+</details>
 
-**Synthetic team for tests (no camera).** `scripts/make_synthetic_session.py` builds a fake
-team (alice and bob enrolled, carol unknown) from three AT&T faces, plus a video
-`session.avi` (30 frames per person), in a separate folder that the tools use when
-`EIGENFACES_ROOT` points to it:
+<details>
+<summary><strong>Camera Troubleshooting (Windows / macOS / Linux)</strong></summary>
 
-- macOS / Linux:
-  `EIGENFACES_ROOT=synthetic uv run python scripts/make_synthetic_session.py synthetic`
-- Windows PowerShell:
-  `$env:EIGENFACES_ROOT = "synthetic"; uv run python scripts/make_synthetic_session.py synthetic`
-  (afterwards `Remove-Item Env:EIGENFACES_ROOT` to use the real data again).
+`eigenfaces-demo` and `eigenfaces-capture` automatically probe camera indices `0–3` with OS-native backends.
+- **Windows:** *Settings → Privacy & security → Camera* → enable *Camera access* and *Let desktop apps access your camera*; close Zoom/Teams/browser tabs holding the camera; try `--camera 1` for USB webcams.
+- **macOS:** *System Settings → Privacy & Security → Camera* → grant permission to Terminal / VS Code and restart the app.
+- **Linux:** Check `ls /dev/video*` and group membership (`sudo usermod -aG video $USER`).
 
-Then, with the same `EIGENFACES_ROOT`:
-`uv run eigenfaces-demo --from-photos --video synthetic/session.avi`. The `synthetic/` folder is
-git-ignored.
+</details>
 
-## Repository layout
+<details>
+<summary><strong>AI Tool Disclosure</strong></summary>
 
-```
-notebooks/eigenfaces.ipynb     the notebook (Sections 1-7)
-src/eigenfaces/
-  config.py                    paths (pathlib, EIGENFACES_ROOT), seed, crop size, template
-  eigenfaces.py                face space: small-matrix trick, projection, distance from face space
-  recognition.py               EigenfaceRecognizer: nearest class, four cases, calibration,
-                               Gaussian window
-  face_map.py                  face map (Eq. 15 corrected, normalised windows), FaceMapDetector,
-                               room space
-  evaluation.py                splits, cross-validation, one-SE rule, open-set rates, DET
-  align.py                     grey conversion, similarity transform, alignment, standardisation
-  data.py                      AT&T and team photo loading, roles.json
-  transforms.py                image changes for the experiments (size, rotation, light, occlusion)
-  baselines.py                 comparison methods only: Fisherfaces, LBPH, ArcFace
-  yunet.py                     YuNet wrapper (helper: face location only)
-  camera.py                    camera / video input for Windows, macOS, Linux
-  hud.py                       shared OpenCV HUD and dashboard drawing primitives
-  capture.py                   eigenfaces-capture
-  demo.py                      eigenfaces-demo
-  viz.py                       plot style and helpers
-scripts/run_notebook.py        run the notebook without a browser
-scripts/make_synthetic_session.py  fake team and video from AT&T faces
-tests/                         pytest unit tests and a headless end-to-end test of the demo
-data/att_faces/  data/team/    datasets (team photos never committed)
-models/                        YuNet (and the optional ArcFace model)
-results/                       figures, tables, cache (generated, git-ignored)
-```
+In accordance with the INF605 Final Project Brief, all AI tools and prompts used during development are logged in [`PROMPTS.md`](PROMPTS.md) and detailed in Section 7 of [`report/INF605_Group17_Final_Report.pdf`](report/INF605_Group17_Final_Report.pdf):
+- **Claude (Anthropic, web chat):** Discussing paper derivations, verifying Eq. 10/13/15 typos, and planning implementation stages.
+- **Claude Code:** Interactive scaffolding of modules, unit tests, notebook cells, baseline comparisons, guided 40-crop enrolment, and room eigenspace (Prompts 1–12).
+- **Google Antigravity (Gemini):** Live-demo failure audit, weighted standardisation & flat-crop rejection, inner-face DIFS+DFFS + side-lighting ramp correlation, 40+ FPS two-stage FFT/BLAS optimization, shared OpenCV HUD (`hud.py`), Git merge resolution, technical report typesetting, and README/demo asset packaging (Prompt 13).
 
-## Library rule
+All reported metrics come directly from executing our code, and all equations and library boundaries were independently verified by the group.
 
-The method itself — PCA with the small-matrix trick, projection, minimum-distance
-classification, distance from face space, the face map, the thresholds and their calibration,
-cross-validation — is written with NumPy (SciPy only for general FFT convolution,
-`scipy.signal.fftconvolve`). Libraries provide general tools only:
+</details>
 
-- **OpenCV**: image I/O, colour conversion, resizing, warping, the camera, drawing, and YuNet
-  (`cv2.FaceDetectorYN`), a helper that only **locates** faces so that we can crop and align
-  them;
-- **Matplotlib** for plots, **pandas** for tables;
-- **scikit-learn / scikit-image / ONNX Runtime** only in `src/eigenfaces/baselines.py` and in the
-  notebook's comparison cells (`sklearn.decomposition.PCA`, Fisherfaces' LDA, LBP, ArcFace);
-  `transforms.py` may use SciPy and scikit-image to change test images, and the notebook takes
-  non-face images from `skimage.data`. None of these is part of the method.
+---
 
-## Checks
+## Authors
 
-```
-uv run pytest
-uv run ruff check .
-uv run python scripts/run_notebook.py
-```
+**INF605 Image Processing — Group 17**
 
-The 64 tests include `tests/test_demo_headless.py`, which runs the whole demo without a camera
-on the synthetic video, `tests/test_enrolment.py` (guided 40-crop live enrolment),
-`tests/test_room.py` (the room eigenspace), `tests/test_window.py` (the Gaussian window,
-white-wall rejection, live-enrolment threshold stability, the per-frame line and "no face" on an
-empty scene), and `tests/test_hud.py` (the shared OpenCV HUD and dashboard rendering for `demo.py`
-and `capture.py`).
-
-## AI tools
-
-We used **Claude** (chat) to discuss the paper and plan the project, **Claude Code**
-(Anthropic's coding assistant) to write the initial code, tests, notebook text and this README
-step by step from our prompts, and **Google Antigravity (Gemini)** to audit the project,
-diagnose and fix live webcam demo issues (white-wall rejection, weighted standardisation with
-the Gaussian window, the inner-face DIFS + DFFS side-lighting-invariant face-map detector, and
-live-enrolment threshold calibration), modernize the OpenCV HUD/dashboard UI in `demo.py` and
-`capture.py` (`hud.py`), add regression tests, and align Section 5 of the notebook with the
-executed results. Every number in the notebook comes from running the code; we checked the code
-against the paper and course brief ourselves. All prompts are recorded in `PROMPTS.md`, and the
-final report discloses the use in detail.
+- **Ozan Yiğit Atasoy** — Core PCA (`eigenfaces.py`), alignment & capture pipeline, live demo audit & debugging, 40+ FPS `FaceMapDetector` optimization, OpenCV HUD (`hud.py`)
+- **Berke Küçük** — Recognition engine & 4 decision cases (`recognition.py`), paper reproductions, 7-fold CV / open-set DET / occlusion recovery (`evaluation.py`), baselines (`baselines.py`)
+- **Levent Berk Karataş** — FFT face map & Eq. 15 erratum (`face_map.py`), live demo architecture & tracking (`demo.py`), Gaussian window study, guided 40-crop enrolment & room eigenspace
 
 ## References
 
-1. M. Turk and A. Pentland, "Eigenfaces for Recognition," *Journal of Cognitive Neuroscience*,
-   3(1), 71–86, 1991. doi:10.1162/jocn.1991.3.1.71
-2. L. Sirovich and M. Kirby, "Low-dimensional procedure for the characterization of human
-   faces," *J. Opt. Soc. Am. A*, 4(3), 519–524, 1987.
-3. R. Everson and L. Sirovich, "Karhunen–Loève procedure for gappy data," *J. Opt. Soc. Am. A*,
-   12(8), 1657–1664, 1995.
-4. P. N. Belhumeur, J. P. Hespanha and D. J. Kriegman, "Eigenfaces vs. Fisherfaces," *IEEE
-   TPAMI*, 19(7), 711–720, 1997.
-5. T. Ahonen, A. Hadid and M. Pietikäinen, "Face Description with Local Binary Patterns,"
-   *IEEE TPAMI*, 28(12), 2037–2041, 2006.
-6. J. Deng, J. Guo, N. Xue and S. Zafeiriou, "ArcFace: Additive Angular Margin Loss for Deep
-   Face Recognition," *CVPR*, 2019.
-7. W. Wu, H. Peng and S. Yu, "YuNet: A Tiny Millisecond-level Face Detector," *Machine
-   Intelligence Research*, 20, 656–665, 2023.
+1. M. Turk and A. Pentland, *"Eigenfaces for Recognition,"* **Journal of Cognitive Neuroscience**, 3(1):71–86, 1991.
+2. L. Sirovich and M. Kirby, *"Low-dimensional procedure for the characterization of human faces,"* **J. Opt. Soc. Am. A**, 4(3):519–524, 1987.
+3. R. Everson and L. Sirovich, *"Karhunen–Loève procedure for gappy data,"* **J. Opt. Soc. Am. A**, 12(8):1657–1664, 1995.
+4. B. Moghaddam and A. Pentland, *"Probabilistic visual learning for object representation,"* **IEEE TPAMI**, 19(7):696–710, 1997.
+5. P. N. Belhumeur, J. P. Hespanha, and D. J. Kriegman, *"Eigenfaces vs. Fisherfaces,"* **IEEE TPAMI**, 19(7):711–720, 1997.
+6. T. Ahonen, A. Hadid, and M. Pietikäinen, *"Face Description with Local Binary Patterns,"* **IEEE TPAMI**, 28(12):2037–2041, 2006.
+7. J. Deng, J. Guo, N. Xue, and S. Zafeiriou, *"ArcFace: Additive Angular Margin Loss for Deep Face Recognition,"* **CVPR**, 2019.
+8. W. Wu, H. Peng, and S. Yu, *"YuNet: A Tiny Millisecond-level Face Detector,"* **Machine Intelligence Research**, 20:656–665, 2023.
 
 ## Licences
 
-- Our code: for the INF605 course project.
-- **YuNet** model: MIT licence (OpenCV model zoo).
-- **ArcFace** (InsightFace `buffalo_sc`, optional): the models are for **non-commercial
-  research use only**; the model is downloaded at run time and not part of the repository.
-- **AT&T Database of Faces**: AT&T Laboratories Cambridge; please credit them when using it.
+- **Project code:** [MIT License](LICENSE).
+- **YuNet ONNX model:** MIT License ([OpenCV Model Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)).
+- **AT&T Database of Faces:** AT&T Laboratories Cambridge.
+- **ArcFace (optional, not bundled):** Non-commercial research use only (downloaded at runtime if enabled).
